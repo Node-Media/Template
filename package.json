@@ -1,0 +1,25 @@
+{
+  "name": "create-node-media-app",
+  "version": "0.1.0",
+  "description": "Scaffold a new Node Media project (Hono + Cloudflare Workers backend, Vite + React frontend) with the stack and known bug-fixes wired in.",
+  "type": "module",
+  "bin": {
+    "create-node-media-app": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "templates"
+  ],
+  "scripts": {
+    "dev": "bun run src/index.ts"
+  },
+  "dependencies": {
+    "@clack/prompts": "^0.8.2"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "engines": {
+    "bun": ">=1.0.0"
+  }
+}

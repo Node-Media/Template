@@ -1,0 +1,11 @@
+# If using Supabase: the pooler connection, transaction mode (port
+# 6543) — matches the localConnectionString in wrangler.toml, which is
+# what Hyperdrive actually uses in local dev (see wrangler.toml and the
+# "Every DB-touching request takes 5-16 seconds" entry in
+# docs/AGENT_RULES.md for why DATABASE_URL itself is only a fallback).
+DATABASE_URL=
+# @auth:google:start
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+# @auth:google:end
+BETTER_AUTH_SECRET=

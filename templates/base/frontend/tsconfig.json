@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    // "types" restricts auto-included @types/* packages to this list,
+    // so react/react-dom must be listed explicitly here too, or JSX
+    // typing breaks. @cloudflare/workers-types is needed to resolve
+    // types like KVNamespace that show up through the type-only
+    // backend import in lib/api-client.ts — see the cross-folder-
+    // import gotcha this same file's comment describes.
+    "types": ["react", "react-dom", "@cloudflare/workers-types"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src"]
+}

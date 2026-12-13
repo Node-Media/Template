@@ -1,0 +1,44 @@
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import * as schema from "./schema";
+
+export type DbEnv = {
+  DATABASE_URL: string;
+  // Optional: only present if a [[hyperdrive]] binding is configured
+  // in wrangler.toml. See the comment below for why this matters.
+  HYPERDRIVE?: { connectionString: string };
+};
+
+// Bug 1 fix: Cloudflare Workers isolate requests. A module-scope
+// postgres.js client gets reused across requests and throws
+// "Cannot perform I/O on behalf of a different request". Never
+// instantiate the client at module scope — always inside getDb(),
+// called fresh per request.
+//
+// Prefer env.HYPERDRIVE.connectionString over env.DATABASE_URL
+// directly. Without Hyperdrive, every request pays a full fresh
+// TCP+TLS+Postgres-auth handshake straight to the database from
+// inside the Worker — against a serverless Postgres like Neon or
+// Supabase, that connection setup (not query time) dominates latency,
+// and on some network paths a single dropped packet during the TLS
+// handshake (PMTUD blackholing the ServerHello/certificate response)
+// can stall a request for several seconds via TCP retry backoff —
+// measured directly: ~5-16s per request without Hyperdrive, ~250-700ms
+// with it, same database, same query. Hyperdrive keeps a pool of
+// already-open connections at Cloudflare's edge (and, via
+// `localConnectionString` in wrangler.toml, a local proxy in
+// `wrangler dev` too) so the Worker connects to that pool instead of
+// re-paying handshake cost on every request. Falls back to
+// DATABASE_URL directly if Hyperdrive isn't configured yet, but don't
+// ship to production without it — see wrangler.toml for setup.
+export function getDb(env: DbEnv) {
+  const connectionString = env.HYPERDRIVE?.connectionString ?? env.DATABASE_URL;
+  const client = postgres(connectionString, {
+    max: 1,
+    prepare: false,
+    fetch_types: false,
+  });
+  return drizzle(client, { schema });
+}
+
+export type Db = ReturnType<typeof getDb>;

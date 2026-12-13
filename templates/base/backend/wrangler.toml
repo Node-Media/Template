@@ -1,0 +1,39 @@
+name = "{{PROJECT_NAME_KEBAB}}-backend"
+main = "src/index.ts"
+compatibility_date = "2024-10-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Non-secret vars go here. Secrets (DATABASE_URL, GOOGLE_CLIENT_ID,
+# GOOGLE_CLIENT_SECRET, BETTER_AUTH_SECRET) are set via:
+#   wrangler secret put <NAME>
+# and for local dev via `.dev.vars` (see `.dev.vars.example`).
+FRONTEND_URL = "http://localhost:5173"
+BACKEND_URL = "http://localhost:8787"
+
+# Backs Better Auth's rate limiter (in-memory storage is a no-op across
+# Workers isolates — see backend/src/auth/rate-limit-storage.ts).
+# `wrangler dev` simulates this locally regardless of `id`. Before
+# deploying, run `wrangler kv namespace create RATE_LIMIT_KV` and
+# replace `id` below with the namespace id it prints.
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "REPLACE_WITH_REAL_KV_NAMESPACE_ID"
+
+# Pools Postgres connections at Cloudflare's edge (and via a local
+# proxy in `wrangler dev`, using localConnectionString) instead of
+# every request paying a fresh TCP+TLS+Postgres-auth handshake to the
+# database directly (see the comment on getDb() in
+# backend/src/db/client.ts). Measured directly building this template:
+# ~5-16s per request without Hyperdrive, ~250-700ms with it, same
+# database, same query — this is not optional for production.
+# `id` is a real per-project Hyperdrive config — create your own with:
+#   wrangler hyperdrive create <name> --connection-string="<DATABASE_URL>"
+# and put the id it prints here; the placeholder below won't work.
+# `localConnectionString` should be the same pooler URL you'd otherwise
+# put in DATABASE_URL/.dev.vars (Supabase: use the port-6543
+# transaction-mode pooler, not port 5432 session mode).
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "REPLACE_WITH_REAL_HYPERDRIVE_CONFIG_ID"
+localConnectionString = "postgresql://user:password@host:6543/postgres"

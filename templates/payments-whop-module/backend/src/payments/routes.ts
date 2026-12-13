@@ -1,0 +1,150 @@
+import { Hono } from "hono";
+import type { AuthEnv } from "../auth/auth";
+import { getAuth } from "../auth/auth";
+import { getDb } from "../db/client";
+import { webhookEvent } from "../db/schema";
+import { createCheckoutSession, cancelMembership, verifyWhopWebhook, type WhopEnv } from "./whop-client";
+import { getPlan } from "./plans";
+import { getActiveSubscriptionForUser } from "./subscription-store";
+import { commonPaymentsRoutes } from "./common-routes";
+import { applyWhopWebhookEvent, type WhopWebhookEvent } from "./webhook-handlers";
+import type { PaymentEmailEnv } from "./emails";
+
+type Bindings = AuthEnv & WhopEnv & PaymentEmailEnv;
+
+// Deliberately tenant-mode-agnostic: this file is never duplicated into
+// a tenant-specific variant (unlike storage/org-routes.ts). A payment is
+// attributed to whichever user is signed in (metadata.userId), not an
+// organization, so it works unmodified with or without the tenant
+// module. Org-level billing is a later concern once that shape exists.
+//
+// Mounts under /api/payments:
+//   GET  /plans, /subscription, /entitlements   (commonPaymentsRoutes)
+//   POST /checkout               start a Whop hosted checkout for a plan
+//   POST /subscription/cancel    cancel the caller's membership
+//   POST /subscription/change    move to a different plan (new checkout +
+//                                auto-cancel of the old membership once
+//                                the replacement activates)
+//   POST /webhook                verified + deduped Whop event stream —
+//                                the source of truth for entitlements
+export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
+  .route("/", commonPaymentsRoutes)
+  .post("/checkout", async (c) => {
+    const auth = getAuth(c.env, getDb(c.env));
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session) return c.json({ error: "Unauthorized" }, 401);
+
+    const body = await c.req
+      .json<{ planKey?: string; redirectUrl?: string }>()
+      .catch(() => null);
+    const plan = body?.planKey ? getPlan(body.planKey) : undefined;
+    if (!body?.planKey || !plan) return c.json({ error: "Unknown planKey" }, 400);
+    if (!plan.whop?.planId) {
+      // The plan exists but its Whop id hasn't been filled into plans.ts.
+      return c.json({ error: `plans.ts has no Whop planId for "${body.planKey}"` }, 400);
+    }
+
+    const checkout = await createCheckoutSession(c.env, {
+      planId: plan.whop.planId,
+      redirectUrl: body.redirectUrl,
+      metadata: { userId: session.user.id, planKey: body.planKey },
+    });
+    if (!checkout) return c.json({ error: "Payments aren't configured yet" }, 503);
+    return c.json({ purchaseUrl: checkout.purchaseUrl });
+  })
+  .post("/subscription/cancel", async (c) => {
+    const db = getDb(c.env);
+    const auth = getAuth(c.env, db);
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session) return c.json({ error: "Unauthorized" }, 401);
+
+    const body = await c.req.json<{ atPeriodEnd?: boolean }>().catch(() => null);
+    const sub = await getActiveSubscriptionForUser(db, session.user.id);
+    if (!sub || sub.provider !== "whop") return c.json({ error: "No active subscription" }, 404);
+
+    const ok = await cancelMembership(
+      c.env,
+      sub.providerSubscriptionId,
+      body?.atPeriodEnd === false ? "immediate" : "at_period_end"
+    );
+    if (!ok) return c.json({ error: "Could not cancel with Whop" }, 502);
+    // The row transitions on the resulting webhook.
+    return c.json({ ok: true });
+  })
+  .post("/subscription/change", async (c) => {
+    const db = getDb(c.env);
+    const auth = getAuth(c.env, db);
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session) return c.json({ error: "Unauthorized" }, 401);
+
+    const body = await c.req.json<{ planKey?: string }>().catch(() => null);
+    const plan = body?.planKey ? getPlan(body.planKey) : undefined;
+    if (!body?.planKey || !plan) return c.json({ error: "Unknown planKey" }, 400);
+    if (!plan.whop?.planId) {
+      return c.json({ error: `plans.ts has no Whop planId for "${body.planKey}"` }, 400);
+    }
+    const current = await getActiveSubscriptionForUser(db, session.user.id);
+    if (!current || current.provider !== "whop") {
+      return c.json({ error: "No active subscription to change" }, 404);
+    }
+
+    // Whop's v1 API has no in-place plan swap. Start a checkout for the
+    // new plan carrying the old membership id; webhook-handlers.ts
+    // cancels the old membership when the new one activates.
+    const checkout = await createCheckoutSession(c.env, {
+      planId: plan.whop.planId,
+      metadata: {
+        userId: session.user.id,
+        planKey: body.planKey,
+        supersedes: current.providerSubscriptionId,
+      },
+    });
+    if (!checkout) return c.json({ error: "Payments aren't configured yet" }, 503);
+    return c.json({ purchaseUrl: checkout.purchaseUrl });
+  })
+  .post("/webhook", async (c) => {
+    // Read as text FIRST — verifyWhopWebhook() signs the exact raw bytes
+    // Whop sent, not a re-serialized JSON.stringify of the parsed body.
+    const rawBody = await c.req.text();
+    const verified = await verifyWhopWebhook(
+      c.env,
+      {
+        id: c.req.header("webhook-id") ?? null,
+        timestamp: c.req.header("webhook-timestamp") ?? null,
+        signature: c.req.header("webhook-signature") ?? null,
+      },
+      rawBody
+    );
+    if (!verified) return c.json({ error: "Invalid signature" }, 401);
+
+    let event: WhopWebhookEvent;
+    try {
+      event = JSON.parse(rawBody);
+    } catch {
+      return c.json({ error: "Malformed body" }, 400);
+    }
+
+    // Idempotency: Whop delivers each event at least once. onConflictDoNothing
+    // + checking the returned rows is atomic, unlike select-then-insert.
+    const [inserted] = await getDb(c.env)
+      .insert(webhookEvent)
+      .values({ id: event.id, provider: "whop", type: event.type })
+      .onConflictDoNothing({ target: webhookEvent.id })
+      .returning();
+
+    if (!inserted) {
+      return c.json({ ok: true, duplicate: true });
+    }
+
+    // Business logic runs only on the first sighting. Isolated in
+    // try/catch: the event is already recorded, so a handler bug must
+    // not turn into an endless Whop retry loop (and must not 500 the
+    // webhook — Whop would retry anyway).
+    try {
+      await applyWhopWebhookEvent(getDb(c.env), c.env, event);
+    } catch (err) {
+      console.error(`[payments] whop handler error for ${event.type} (${event.id}): ${String(err)}`);
+    }
+
+    return c.json({ ok: true });
+  });

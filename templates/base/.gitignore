@@ -1,0 +1,6 @@
+node_modules/
+.env
+.dev.vars
+dist/
+.wrangler/
+routeTree.gen.ts
