@@ -35,6 +35,8 @@ export type EmailEnv = {
   // Bare address on a domain onboarded to Cloudflare Email Service —
   // sends from any other domain fail with E_SENDER_NOT_VERIFIED.
   EMAIL_FROM?: string;
+  // Only used to detect a local dev server for the log-only fallback.
+  FRONTEND_URL?: string;
 };
 
 export type SendEmailArgs = {
@@ -50,11 +52,28 @@ export type SendEmailArgs = {
 // Errors carrying a `code` (E_SENDER_NOT_VERIFIED,
 // E_RECIPIENT_NOT_ALLOWED, E_RATE_LIMIT_EXCEEDED, E_DAILY_LIMIT_EXCEEDED,
 // ...), logged here so the real cause is visible in `wrangler tail`.
+// The fallback log includes the message body — which carries sign-in
+// codes and invitation links — so only emit it on a local dev server.
+// In any deployed environment (FRONTEND_URL not localhost) log just the
+// fact that mail wasn't sent, never the credential-bearing content.
+function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
+  try {
+    const host = new URL(env.FRONTEND_URL ?? "").hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 export async function sendEmail(env: EmailEnv, { to, subject, html, text }: SendEmailArgs): Promise<boolean> {
   if (!env.EMAIL || !env.EMAIL_FROM) {
-    console.log(
-      `[email] EMAIL binding/EMAIL_FROM not configured — logging instead of sending.\nto: ${to}\nsubject: ${subject}\n${text ?? html}`
-    );
+    if (isLocalDev(env)) {
+      console.log(
+        `[email] EMAIL binding/EMAIL_FROM not configured — logging instead of sending.\nto: ${to}\nsubject: ${subject}\n${text ?? html}`
+      );
+    } else {
+      console.error(`[email] EMAIL binding/EMAIL_FROM not configured — "${subject}" was NOT sent (body not logged outside local dev).`);
+    }
     return false;
   }
 

@@ -11,6 +11,8 @@ import type { RazorpayEnv } from "./razorpay-client";
 
 export type RazorpayWebhookEvent = {
   event: string;
+  // epoch seconds; part of the signed body
+  created_at?: number;
   payload?: {
     subscription?: { entity?: Record<string, any> };
     payment?: { entity?: Record<string, any> };
@@ -36,6 +38,20 @@ export async function applyRazorpayWebhookEvent(
   const sub = event.payload?.subscription?.entity;
   const pay = event.payload?.payment?.entity;
   const order = event.payload?.order?.entity;
+
+  // Out-of-order / replayed protection: a subscription event created
+  // before we last wrote that subscription is stale (an older
+  // "activated" must not resurrect a since-cancelled row).
+  if (event.event.startsWith("subscription.") && typeof sub?.id === "string") {
+    const known = await getSubscriptionByProviderId(db, sub.id);
+    if (
+      known &&
+      typeof event.created_at === "number" &&
+      event.created_at * 1000 < known.updatedAt.getTime()
+    ) {
+      return;
+    }
+  }
 
   switch (event.event) {
     // One-time purchase fully paid. order.paid carries BOTH order + the

@@ -66,6 +66,7 @@ export async function createOrder(
 
   try {
     const res = await fetch(`${RAZORPAY_API_BASE}/orders`, {
+      signal: AbortSignal.timeout(10_000),
       method: "POST",
       headers: {
         // Razorpay uses HTTP Basic auth: key_id as username,
@@ -143,6 +144,7 @@ export async function createSubscription(
   }
   try {
     const res = await fetch(`${RAZORPAY_API_BASE}/subscriptions`, {
+      signal: AbortSignal.timeout(10_000),
       method: "POST",
       headers: { Authorization: basicAuth(env), "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -174,6 +176,7 @@ export async function cancelSubscription(
   if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return false;
   try {
     const res = await fetch(`${RAZORPAY_API_BASE}/subscriptions/${subscriptionId}/cancel`, {
+      signal: AbortSignal.timeout(10_000),
       method: "POST",
       headers: { Authorization: basicAuth(env), "Content-Type": "application/json" },
       body: JSON.stringify({ cancel_at_cycle_end: cancelAtCycleEnd ? 1 : 0 }),
@@ -201,6 +204,7 @@ export async function changeSubscriptionPlan(
   if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return false;
   try {
     const res = await fetch(`${RAZORPAY_API_BASE}/subscriptions/${subscriptionId}`, {
+      signal: AbortSignal.timeout(10_000),
       method: "PATCH",
       headers: { Authorization: basicAuth(env), "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -227,6 +231,7 @@ export async function getSubscription(
   if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return null;
   try {
     const res = await fetch(`${RAZORPAY_API_BASE}/subscriptions/${subscriptionId}`, {
+      signal: AbortSignal.timeout(10_000),
       headers: { Authorization: basicAuth(env) },
     });
     if (!res.ok) {

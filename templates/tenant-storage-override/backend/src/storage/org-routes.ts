@@ -3,7 +3,19 @@ import type { AuthEnv } from "../auth/auth";
 import { getAuth } from "../auth/auth";
 import { resolveActiveOrganization } from "../auth/org-middleware";
 import { getDb } from "../db/client";
-import { deleteFile, getFile, uploadFile, MAX_UPLOAD_BYTES, type StorageEnv } from "./client";
+import { and, eq } from "drizzle-orm";
+import { member as memberTable } from "../db/schema";
+import {
+  deleteFile,
+  fileResponse,
+  getFile,
+  parseAllowedContentType,
+  readBoundedBody,
+  uploadFile,
+  MAX_UPLOAD_BYTES,
+  UploadTooLargeError,
+  type StorageEnv,
+} from "./client";
 
 type Bindings = AuthEnv & StorageEnv;
 
@@ -15,11 +27,24 @@ type Bindings = AuthEnv & StorageEnv;
 // this route doesn't accept an orgId in the write path, so a caller
 // can never write to an org they aren't currently in.
 //
-// Membership alone is enough to write here (no owner/admin check) —
-// deliberately permissive for a first pass. If a real project wants
-// "only admins can change the logo", gate the POST/DELETE handlers
-// below on the caller's role in `member` the same way any other
-// admin-only org action would.
+// Only org owners and admins can change or remove the logo — it is
+// publicly served, so write access is restricted to the roles that
+// manage the org rather than every member.
+async function canManageOrg(
+  db: ReturnType<typeof getDb>,
+  userId: string,
+  organizationId: string
+): Promise<boolean> {
+  const [row] = await db
+    .select({ role: memberTable.role })
+    .from(memberTable)
+    .where(and(eq(memberTable.userId, userId), eq(memberTable.organizationId, organizationId)))
+    .limit(1);
+  // Better Auth stores roles as a comma-separated string.
+  const roles = (row?.role ?? "").split(",").map((r) => r.trim());
+  return roles.includes("owner") || roles.includes("admin");
+}
+
 export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
   .post("/org", async (c) => {
     const db = getDb(c.env);
@@ -32,14 +57,25 @@ export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
       session.session.activeOrganizationId
     );
     if (!organization) return c.json({ error: "No active organization" }, 400);
+    if (!(await canManageOrg(db, session.user.id, organization.id))) {
+      return c.json({ error: "Only organization owners and admins can change the logo" }, 403);
+    }
 
-    const contentType = c.req.header("content-type") || "application/octet-stream";
-    const body = await c.req.arrayBuffer();
+    const contentType = parseAllowedContentType(c.req.header("content-type"));
+    if (!contentType) {
+      return c.json({ error: "Unsupported file type — PNG, JPEG, WebP or GIF only" }, 415);
+    }
+    let body: Uint8Array;
+    try {
+      body = await readBoundedBody(c.req.raw);
+    } catch (err) {
+      if (err instanceof UploadTooLargeError) {
+        return c.json({ error: `File too large — max ${MAX_UPLOAD_BYTES} bytes` }, 413);
+      }
+      throw err;
+    }
     if (body.byteLength === 0) {
       return c.json({ error: "Empty upload" }, 400);
-    }
-    if (body.byteLength > MAX_UPLOAD_BYTES) {
-      return c.json({ error: `File too large — max ${MAX_UPLOAD_BYTES} bytes` }, 413);
     }
 
     await uploadFile(c.env, `orgs/${organization.id}/current`, body, contentType);
@@ -56,6 +92,9 @@ export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
       session.session.activeOrganizationId
     );
     if (!organization) return c.json({ error: "No active organization" }, 400);
+    if (!(await canManageOrg(db, session.user.id, organization.id))) {
+      return c.json({ error: "Only organization owners and admins can remove the logo" }, 403);
+    }
 
     await deleteFile(c.env, `orgs/${organization.id}/current`);
     return c.json({ ok: true });
@@ -66,7 +105,5 @@ export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
   .get("/orgs/:orgId", async (c) => {
     const object = await getFile(c.env, `orgs/${c.req.param("orgId")}/current`);
     if (!object) return c.json({ error: "Not found" }, 404);
-    return new Response(object.body, {
-      headers: { "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream" },
-    });
+    return fileResponse(object);
   });

@@ -12,6 +12,30 @@ export type VapidEnv = {
   VAPID_SUBJECT?: string;
 };
 
+// Accepts only public https endpoints. Browsers hand out endpoints on the
+// push services' own hosts, so anything else (http, IP literals,
+// localhost, internal names, credentials in the URL) is an attempt to
+// aim the server's outbound fetch somewhere it shouldn't go.
+export function isSafePushEndpoint(endpoint: string): boolean {
+  if (endpoint.length > 2048) return false;
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  if (url.port && url.port !== "443") return false;
+  const host = url.hostname.toLowerCase();
+  if (!host.includes(".") || host.endsWith(".")) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return false;
+  if (host.endsWith(".local") || host.endsWith(".internal")) return false;
+  // IPv4 literal or IPv6 literal
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return false;
+  return true;
+}
+
 type Sub = { endpoint: string; p256dh: string; auth: string };
 
 // Sends a PAYLOADLESS Web Push (RFC 8030). No encrypted body, so no
@@ -25,6 +49,12 @@ type Sub = { endpoint: string; p256dh: string; auth: string };
 // the row is deleted so we stop trying it.
 export async function sendWebPush(db: Db, env: VapidEnv, sub: Sub): Promise<void> {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY || !env.VAPID_SUBJECT) return;
+  // Re-validate at send time: rows written before validation existed (or
+  // by another code path) must not be fetched either.
+  if (!isSafePushEndpoint(sub.endpoint)) {
+    await db.delete(pushSubscription).where(eq(pushSubscription.endpoint, sub.endpoint));
+    return;
+  }
   try {
     const audience = new URL(sub.endpoint).origin;
     const jwt = await vapidJwt(
@@ -40,12 +70,17 @@ export async function sendWebPush(db: Db, env: VapidEnv, sub: Sub): Promise<void
       // Bound the call: createNotification awaits this fan-out, so a hung
       // push endpoint must not stall the request that triggered it.
       signal: AbortSignal.timeout(5000),
+      // Never follow redirects — a push service has no reason to send us
+      // elsewhere, and following would carry the VAPID header along.
+      redirect: "manual",
       headers: {
         TTL: "60",
         Authorization: `vapid t=${jwt}, k=${env.VAPID_PUBLIC_KEY}`,
       },
     });
-    if (res.status === 404 || res.status === 410) {
+    if (res.status >= 300 && res.status < 400) {
+      await db.delete(pushSubscription).where(eq(pushSubscription.endpoint, sub.endpoint));
+    } else if (res.status === 404 || res.status === 410) {
       await db.delete(pushSubscription).where(eq(pushSubscription.endpoint, sub.endpoint));
     } else if (!res.ok) {
       console.error(

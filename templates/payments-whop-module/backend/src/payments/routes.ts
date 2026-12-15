@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { eq } from "drizzle-orm";
 import type { AuthEnv } from "../auth/auth";
 import { getAuth } from "../auth/auth";
 import { getDb } from "../db/client";
@@ -11,6 +12,32 @@ import { applyWhopWebhookEvent, type WhopWebhookEvent } from "./webhook-handlers
 import type { PaymentEmailEnv } from "./emails";
 
 type Bindings = AuthEnv & WhopEnv & PaymentEmailEnv;
+
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+
+// Reads a webhook body as text, refusing anything over the cap before
+// (Content-Length) or while (streamed) buffering it — this runs before
+// signature verification, so it's reachable by unauthenticated callers.
+async function readWebhookBody(req: Request): Promise<string | null> {
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_WEBHOOK_BODY_BYTES) return null;
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_WEBHOOK_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
 
 // Deliberately tenant-mode-agnostic: this file is never duplicated into
 // a tenant-specific variant (unlike storage/org-routes.ts). A payment is
@@ -44,9 +71,22 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
       return c.json({ error: `plans.ts has no Whop planId for "${body.planKey}"` }, 400);
     }
 
+    // Post-payment redirect must stay on our own frontend — a
+    // client-supplied URL elsewhere would be an open redirect.
+    let redirectUrl: string | undefined;
+    if (body.redirectUrl) {
+      try {
+        const target = new URL(body.redirectUrl);
+        if (target.origin !== new URL(c.env.FRONTEND_URL).origin) throw new Error("origin");
+        redirectUrl = target.toString();
+      } catch {
+        return c.json({ error: "redirectUrl must be on the app's own origin" }, 400);
+      }
+    }
+
     const checkout = await createCheckoutSession(c.env, {
       planId: plan.whop.planId,
-      redirectUrl: body.redirectUrl,
+      redirectUrl,
       metadata: { userId: session.user.id, planKey: body.planKey },
     });
     if (!checkout) return c.json({ error: "Payments aren't configured yet" }, 503);
@@ -80,6 +120,9 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     const body = await c.req.json<{ planKey?: string }>().catch(() => null);
     const plan = body?.planKey ? getPlan(body.planKey) : undefined;
     if (!body?.planKey || !plan) return c.json({ error: "Unknown planKey" }, 400);
+    if (plan.kind !== "subscription") {
+      return c.json({ error: "Can only change to a subscription plan" }, 400);
+    }
     if (!plan.whop?.planId) {
       return c.json({ error: `plans.ts has no Whop planId for "${body.planKey}"` }, 400);
     }
@@ -105,7 +148,9 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
   .post("/webhook", async (c) => {
     // Read as text FIRST — verifyWhopWebhook() signs the exact raw bytes
     // Whop sent, not a re-serialized JSON.stringify of the parsed body.
-    const rawBody = await c.req.text();
+    // Size-capped: this runs pre-verification.
+    const rawBody = await readWebhookBody(c.req.raw);
+    if (rawBody === null) return c.json({ error: "Payload too large" }, 413);
     const verified = await verifyWhopWebhook(
       c.env,
       {
@@ -123,10 +168,14 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     } catch {
       return c.json({ error: "Malformed body" }, 400);
     }
+    if (!event || typeof event.id !== "string" || !event.id || typeof event.type !== "string") {
+      return c.json({ error: "Malformed event" }, 400);
+    }
 
     // Idempotency: Whop delivers each event at least once. onConflictDoNothing
     // + checking the returned rows is atomic, unlike select-then-insert.
-    const [inserted] = await getDb(c.env)
+    const db = getDb(c.env);
+    const [inserted] = await db
       .insert(webhookEvent)
       .values({ id: event.id, provider: "whop", type: event.type })
       .onConflictDoNothing({ target: webhookEvent.id })
@@ -136,14 +185,18 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
       return c.json({ ok: true, duplicate: true });
     }
 
-    // Business logic runs only on the first sighting. Isolated in
-    // try/catch: the event is already recorded, so a handler bug must
-    // not turn into an endless Whop retry loop (and must not 500 the
-    // webhook — Whop would retry anyway).
+    // If the handler fails, un-record the event and return 500 so Whop
+    // retries — otherwise a transient error would be deduped away and the
+    // entitlement / email never applied. Handlers are idempotent.
     try {
-      await applyWhopWebhookEvent(getDb(c.env), c.env, event);
+      await applyWhopWebhookEvent(db, c.env, event);
     } catch (err) {
       console.error(`[payments] whop handler error for ${event.type} (${event.id}): ${String(err)}`);
+      await db
+        .delete(webhookEvent)
+        .where(eq(webhookEvent.id, event.id))
+        .catch((e) => console.error(`[payments] could not release webhook event: ${String(e)}`));
+      return c.json({ error: "Handler failed" }, 500);
     }
 
     return c.json({ ok: true });

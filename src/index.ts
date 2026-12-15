@@ -623,6 +623,12 @@ function extractResourceId(output: string): string | null {
 // here specifically: unlike `wrangler dev`, these are simple one-shot
 // API calls, not the dev/esbuild pipeline that broke on wrangler v4
 // during this template's own testing).
+// Exact wrangler version used for the scaffold-time Cloudflare calls.
+// These run with the user's Cloudflare login and DATABASE_URL, so don't
+// let `bunx` resolve "latest" from npm at runtime. Keep in step with the
+// wrangler version pinned in templates/base/backend/package.json.
+const WRANGLER_PKG = "wrangler@4.157.0";
+
 async function setupCloudflareResources(
   targetDir: string,
   databaseUrl: string,
@@ -643,7 +649,7 @@ async function setupCloudflareResources(
   // files, .dev.vars, etc. have already been written to disk.
   try {
     cf.start("Checking for wrangler");
-    const versionCheck = await runCapture("bunx", ["wrangler", "--version"], backendDir);
+    const versionCheck = await runCapture("bunx", [WRANGLER_PKG, "--version"], backendDir);
     if (versionCheck.code !== 0) {
       cf.stop("wrangler isn't available");
       p.log.warn(
@@ -654,13 +660,13 @@ async function setupCloudflareResources(
     cf.stop(`Found wrangler (${versionCheck.stdout.trim()})`);
 
     cf.start("Checking Cloudflare login");
-    let whoami = await runCapture("bunx", ["wrangler", "whoami"], backendDir);
+    let whoami = await runCapture("bunx", [WRANGLER_PKG, "whoami"], backendDir);
     let loggedIn = /you are logged in|associated with the email/i.test(whoami.stdout);
     if (!loggedIn) {
       cf.stop("Not logged in to Cloudflare");
       p.log.info("Opening `wrangler login` — finish logging in in your browser to continue.");
-      await run("bunx", ["wrangler", "login"], backendDir);
-      whoami = await runCapture("bunx", ["wrangler", "whoami"], backendDir);
+      await run("bunx", [WRANGLER_PKG, "login"], backendDir);
+      whoami = await runCapture("bunx", [WRANGLER_PKG, "whoami"], backendDir);
       loggedIn = /you are logged in|associated with the email/i.test(whoami.stdout);
       if (!loggedIn) {
         p.log.warn("Still not logged in — skipping Hyperdrive/KV/R2 setup.");
@@ -673,7 +679,7 @@ async function setupCloudflareResources(
     cf.start("Creating KV namespace for rate limiting");
     const kvResult = await runCapture(
       "bunx",
-      ["wrangler", "kv", "namespace", "create", "RATE_LIMIT_KV"],
+      [WRANGLER_PKG, "kv", "namespace", "create", "RATE_LIMIT_KV"],
       backendDir
     );
     const kvId = extractResourceId(kvResult.stdout);
@@ -692,7 +698,7 @@ async function setupCloudflareResources(
       cf.start("Creating Hyperdrive config");
       const hdResult = await runCapture(
         "bunx",
-        ["wrangler", "hyperdrive", "create", `${kebabName}-hyperdrive`, `--connection-string=${databaseUrl}`],
+        [WRANGLER_PKG, "hyperdrive", "create", `${kebabName}-hyperdrive`, `--connection-string=${databaseUrl}`],
         backendDir
       );
       hyperdriveId = extractResourceId(hdResult.stdout);
@@ -713,7 +719,7 @@ async function setupCloudflareResources(
       cf.start("Creating R2 bucket");
       const r2Result = await runCapture(
         "bunx",
-        ["wrangler", "r2", "bucket", "create", `${kebabName}-uploads`],
+        [WRANGLER_PKG, "r2", "bucket", "create", `${kebabName}-uploads`],
         backendDir
       );
       r2Created = r2Result.code === 0;
@@ -759,6 +765,13 @@ async function main() {
     placeholder: "my-app",
     validate: (value) => {
       if (!value || !value.trim()) return "Project name is required";
+      // The display name is substituted verbatim into HTML, a JSX string
+      // and Markdown, so restrict it to characters that are inert in all
+      // three (no quotes-breaking, tags, braces, backticks, newlines).
+      if (value.length > 64) return "Project name must be 64 characters or fewer";
+      if (!/^[\p{L}\p{N} ._'-]+$/u.test(value.trim())) {
+        return "Use only letters, numbers, spaces, and . _ ' -";
+      }
       return undefined;
     },
   });
@@ -1231,45 +1244,34 @@ async function scaffold(opts: ScaffoldOptions, cwd: string = process.cwd()) {
       : []),
     "",
   ].join("\n");
-  await writeFile(path.join(targetDir, "backend", ".dev.vars"), backendDevVars, "utf8");
+  await writeFile(path.join(targetDir, "backend", ".dev.vars"), backendDevVars, { encoding: "utf8", mode: 0o600 });
   const frontendEnv = [
     "VITE_API_URL=http://localhost:8787",
     // Not secret — the browser needs it to subscribe to push.
     ...(pushEnabled && vapid ? [`VITE_VAPID_PUBLIC_KEY=${vapid.publicKey}`] : []),
     "",
   ].join("\n");
-  await writeFile(path.join(targetDir, "frontend", ".env"), frontendEnv, "utf8");
+  await writeFile(path.join(targetDir, "frontend", ".env"), frontendEnv, { encoding: "utf8", mode: 0o600 });
   s.stop("Wrote backend/.dev.vars and frontend/.env");
 
   // wrangler.toml's [[hyperdrive]] block ships with a placeholder
-  // localConnectionString ("...@host:6543/..."). getDb(env) always
-  // prefers env.HYPERDRIVE.connectionString over env.DATABASE_URL
-  // whenever the binding exists at all — wrangler dev simulates the
-  // binding locally regardless of whether `id` is real, so it can't
-  // tell "placeholder" from "real". Left alone, that means whatever
-  // DATABASE_URL was just typed in never actually gets used locally:
-  // every request tries to resolve the literal fake host "host" and
-  // fails DNS lookup. AGENT_RULES.md/wrangler.toml's own comments say
-  // localConnectionString should be the same pooler URL as
-  // DATABASE_URL — since we already have it, just patch it in here
-  // instead of leaving this as a second manual step.
+  // localConnectionString. getDb(env) always prefers
+  // env.HYPERDRIVE.connectionString whenever the binding exists, and
+  // `wrangler dev` simulates it from localConnectionString — so left
+  // alone, the real DATABASE_URL is never used locally. The real URL
+  // contains the DB password and wrangler.toml is committed, so it must
+  // NOT be written there. Wrangler lets the same value come from the
+  // WRANGLER_HYPERDRIVE_LOCAL_CONNECTION_STRING_<BINDING> env var, which
+  // it reads from backend/.env (gitignored, written 0600).
   if (databaseUrl) {
-    const wranglerTomlPath = path.join(targetDir, "backend", "wrangler.toml");
-    if (existsSync(wranglerTomlPath)) {
-      const wranglerToml = await readFile(wranglerTomlPath, "utf8");
-      const placeholder = 'localConnectionString = "postgresql://user:password@host:6543/postgres"';
-      if (wranglerToml.includes(placeholder)) {
-        // Minimal TOML basic-string escaping — connection strings don't
-        // normally contain these, but don't emit invalid TOML if one did.
-        const escaped = databaseUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        await writeFile(
-          wranglerTomlPath,
-          wranglerToml.replace(placeholder, `localConnectionString = "${escaped}"`),
-          "utf8"
-        );
-        p.log.info("Set localConnectionString in backend/wrangler.toml to your DATABASE_URL.");
-      }
-    }
+    await writeFile(
+      path.join(targetDir, "backend", ".env"),
+      `WRANGLER_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=${databaseUrl}\n`,
+      { encoding: "utf8", mode: 0o600 }
+    );
+    p.log.info(
+      "Wrote the local Hyperdrive connection string to backend/.env (gitignored) — it is not stored in wrangler.toml."
+    );
   }
 
   // Without Google, drop GOOGLE_CLIENT_ID/SECRET from wrangler.toml's

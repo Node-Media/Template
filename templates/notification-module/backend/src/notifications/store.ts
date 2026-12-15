@@ -41,7 +41,8 @@ export async function createNotification(
       const subs = await db
         .select()
         .from(pushSubscription)
-        .where(eq(pushSubscription.userId, args.userId));
+        .where(eq(pushSubscription.userId, args.userId))
+        .limit(10);
       await Promise.allSettled(subs.map((s) => sendWebPush(db, env, s)));
     } catch (err) {
       console.error(`[notifications] push fan-out failed: ${String(err)}`);

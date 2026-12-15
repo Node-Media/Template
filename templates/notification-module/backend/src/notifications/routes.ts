@@ -1,9 +1,12 @@
 import { Hono } from "hono";
-import { and, eq } from "drizzle-orm";
+import { and, count, eq } from "drizzle-orm";
 import { getAuth, type AuthEnv } from "../auth/auth";
 import { getDb } from "../db/client";
 import { pushSubscription } from "../db/schema";
+import { isSafePushEndpoint } from "./push";
 import { listForUser, countUnread, markRead, markAllRead } from "./store";
+
+const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 10;
 
 // Mounted at /api/notifications by the CLI's index.ts splice. Bindings is
 // just AuthEnv — sending push happens server-side inside
@@ -49,6 +52,36 @@ export const notificationRoutes = new Hono<{ Bindings: AuthEnv }>()
       .catch(() => null);
     if (!body?.endpoint || !body.keys?.p256dh || !body.keys?.auth) {
       return c.json({ error: "endpoint and keys (p256dh, auth) are required" }, 400);
+    }
+
+    if (!isSafePushEndpoint(body.endpoint)) {
+      return c.json({ error: "endpoint must be a public https push-service URL" }, 400);
+    }
+    if (body.keys.p256dh.length > 256 || body.keys.auth.length > 256) {
+      return c.json({ error: "invalid keys" }, 400);
+    }
+
+    // Cap rows per user so one account can't fan a single notification
+    // out into unbounded outbound requests. Re-subscribing an endpoint
+    // the user already owns doesn't count against the cap.
+    const [existing] = await db
+      .select({ id: pushSubscription.id })
+      .from(pushSubscription)
+      .where(
+        and(
+          eq(pushSubscription.endpoint, body.endpoint),
+          eq(pushSubscription.userId, session.user.id)
+        )
+      )
+      .limit(1);
+    if (!existing) {
+      const [row] = await db
+        .select({ value: count() })
+        .from(pushSubscription)
+        .where(eq(pushSubscription.userId, session.user.id));
+      if ((row?.value ?? 0) >= MAX_PUSH_SUBSCRIPTIONS_PER_USER) {
+        return c.json({ error: "Too many push subscriptions" }, 429);
+      }
     }
 
     // Keyed on endpoint (UNIQUE): re-subscribing the same browser, or a

@@ -11,6 +11,8 @@ export type EmailEnv = {
   // Unused by this log-only version — declared so callers can type
   // their env against EmailEnv without caring which version shipped.
   EMAIL_FROM?: string;
+  // Only used to detect a local dev server for the log-only fallback.
+  FRONTEND_URL?: string;
 };
 
 export type SendEmailArgs = {
@@ -24,8 +26,25 @@ export type SendEmailArgs = {
 
 // Logs instead of sending. Returns false (= not sent), same as the
 // real versions do when unconfigured or when delivery fails.
-export async function sendEmail(_env: EmailEnv, { to, subject, html, text }: SendEmailArgs): Promise<boolean> {
-  console.log(`[email] no email provider configured — logging instead of sending.\nto: ${to}\nsubject: ${subject}\n${text ?? html}`);
+// The fallback log includes the message body — which carries sign-in
+// codes and invitation links — so only emit it on a local dev server.
+// In any deployed environment (FRONTEND_URL not localhost) log just the
+// fact that mail wasn't sent, never the credential-bearing content.
+function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
+  try {
+    const host = new URL(env.FRONTEND_URL ?? "").hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export async function sendEmail(env: EmailEnv, { to, subject, html, text }: SendEmailArgs): Promise<boolean> {
+  if (isLocalDev(env)) {
+    console.log(`[email] no email provider configured — logging instead of sending.\nto: ${to}\nsubject: ${subject}\n${text ?? html}`);
+  } else {
+    console.error(`[email] no email provider configured — message "${subject}" was NOT sent (body not logged outside local dev).`);
+  }
   return false;
 }
 

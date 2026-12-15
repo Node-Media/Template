@@ -2,7 +2,17 @@ import { Hono } from "hono";
 import type { AuthEnv } from "../auth/auth";
 import { getAuth } from "../auth/auth";
 import { getDb } from "../db/client";
-import { deleteFile, getFile, uploadFile, MAX_UPLOAD_BYTES, type StorageEnv } from "./client";
+import {
+  deleteFile,
+  fileResponse,
+  getFile,
+  parseAllowedContentType,
+  readBoundedBody,
+  uploadFile,
+  MAX_UPLOAD_BYTES,
+  UploadTooLargeError,
+  type StorageEnv,
+} from "./client";
 
 type Bindings = AuthEnv & StorageEnv;
 
@@ -30,13 +40,21 @@ export const filesRoutes = new Hono<{ Bindings: Bindings }>()
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
 
-    const contentType = c.req.header("content-type") || "application/octet-stream";
-    const body = await c.req.arrayBuffer();
+    const contentType = parseAllowedContentType(c.req.header("content-type"));
+    if (!contentType) {
+      return c.json({ error: "Unsupported file type — PNG, JPEG, WebP or GIF only" }, 415);
+    }
+    let body: Uint8Array;
+    try {
+      body = await readBoundedBody(c.req.raw);
+    } catch (err) {
+      if (err instanceof UploadTooLargeError) {
+        return c.json({ error: `File too large — max ${MAX_UPLOAD_BYTES} bytes` }, 413);
+      }
+      throw err;
+    }
     if (body.byteLength === 0) {
       return c.json({ error: "Empty upload" }, 400);
-    }
-    if (body.byteLength > MAX_UPLOAD_BYTES) {
-      return c.json({ error: `File too large — max ${MAX_UPLOAD_BYTES} bytes` }, 413);
     }
 
     const key = `users/${session.user.id}/current`;
@@ -50,9 +68,7 @@ export const filesRoutes = new Hono<{ Bindings: Bindings }>()
 
     const object = await getFile(c.env, `users/${session.user.id}/current`);
     if (!object) return c.json({ error: "Not found" }, 404);
-    return new Response(object.body, {
-      headers: { "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream" },
-    });
+    return fileResponse(object);
   })
   .delete("/me", async (c) => {
     const auth = getAuth(c.env, getDb(c.env));
@@ -66,7 +82,5 @@ export const filesRoutes = new Hono<{ Bindings: Bindings }>()
   .get("/users/:userId", async (c) => {
     const object = await getFile(c.env, `users/${c.req.param("userId")}/current`);
     if (!object) return c.json({ error: "Not found" }, 404);
-    return new Response(object.body, {
-      headers: { "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream" },
-    });
+    return fileResponse(object);
   });

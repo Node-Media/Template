@@ -345,10 +345,10 @@ steps above rather than as separate projects:**
 
 
 
-GOOGLE_CLIENT_ID=1060529498804-5to2k2t6rcpqu0ugabh4navqs09fkrav.apps.googleusercontent.com 
-GOOGLE_CLIENT_SECRET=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
+GOOGLE_CLIENT_ID=<your-google-client-id> 
+GOOGLE_CLIENT_SECRET=<your-google-client-secret>
 
-postgresql://postgres.qguysapfcxmruvfnmewb:YOUR_PASSWORD@aws-0-ap-south-1.pooler.supabase.com:6543/postgres
+postgresql://<user>:<password>@<host>:6543/postgres
 
 
-Resend=re_QfMySATt_ARd9E6ER84qwvURxkRSAkV9y
+RESEND_API_KEY=<your-resend-api-key>

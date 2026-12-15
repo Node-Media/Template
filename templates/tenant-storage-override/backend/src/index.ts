@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { secureHeaders } from "hono/secure-headers";
 import { getAuth, type AuthEnv } from "./auth/auth";
 import { resolveActiveOrganization } from "./auth/org-middleware";
 import { getDb } from "./db/client";
@@ -17,6 +18,22 @@ const app = new Hono<{ Bindings: Bindings }>()
       credentials: true,
     })
   )
+  // Defense in depth for the cookie-authenticated API: baseline security
+  // headers, and reject state-changing requests whose Origin is present
+  // but isn't our frontend (SameSite=Lax alone doesn't stop same-site
+  // sibling subdomains). Requests with no Origin (curl, server-to-server
+  // webhooks) pass through; /api/payments/webhook is signature-verified.
+  .use("/api/*", secureHeaders({ crossOriginResourcePolicy: false }))
+  .use("/api/*", async (c, next) => {
+    const method = c.req.method;
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return next();
+    if (c.req.path === "/api/payments/webhook") return next();
+    const origin = c.req.header("origin");
+    if (origin && origin !== new URL(c.env.FRONTEND_URL).origin) {
+      return c.json({ error: "Forbidden origin" }, 403);
+    }
+    return next();
+  })
   .on(["POST", "GET"], "/api/auth/*", (c) => {
     const auth = getAuth(c.env, getDb(c.env));
     return auth.handler(c.req.raw);

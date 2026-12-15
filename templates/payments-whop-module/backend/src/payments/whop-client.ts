@@ -43,6 +43,7 @@ export async function createCheckoutSession(
 
   try {
     const res = await fetch(`${WHOP_API_BASE}/checkout_configurations`, {
+      signal: AbortSignal.timeout(10_000),
       method: "POST",
       headers: {
         Authorization: `Bearer ${env.WHOP_API_KEY}`,
@@ -91,6 +92,7 @@ export async function cancelMembership(
   }
   try {
     const res = await fetch(`${WHOP_API_BASE}/memberships/${membershipId}/cancel`, {
+      signal: AbortSignal.timeout(10_000),
       method: "POST",
       headers: {
         Authorization: `Bearer ${env.WHOP_API_KEY}`,
@@ -119,6 +121,7 @@ export async function getMembership(
   if (!env.WHOP_API_KEY) return null;
   try {
     const res = await fetch(`${WHOP_API_BASE}/memberships/${membershipId}`, {
+      signal: AbortSignal.timeout(10_000),
       headers: { Authorization: `Bearer ${env.WHOP_API_KEY}` },
     });
     if (!res.ok) {

@@ -60,7 +60,9 @@ export type PlanKey = keyof typeof PLANS;
 const REGISTRY: Record<string, PlanDef> = PLANS;
 
 export function getPlan(key: string): PlanDef | undefined {
-  return REGISTRY[key];
+  // Own-property check: "__proto__" / "constructor" / "toString" must not
+  // resolve to inherited Object.prototype members.
+  return Object.hasOwn(REGISTRY, key) ? REGISTRY[key] : undefined;
 }
 
 // Reverse lookup: given a provider's own plan id as it appears in a

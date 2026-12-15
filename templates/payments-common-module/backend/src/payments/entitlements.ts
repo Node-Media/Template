@@ -7,6 +7,10 @@ import { subscription, purchase } from "../db/schema";
 import { getPlan } from "./plans";
 import { ENTITLED_STATUSES } from "./subscription-store";
 
+// Slack past currentPeriodEnd for renewal webhooks that arrive a little
+// late (and the documented past_due grace period).
+const PERIOD_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+
 // The capability strings a user currently holds, unioned across:
 //   - every subscription row whose status still grants access
 //     (trialing / active / past_due — past_due is a deliberate grace
@@ -20,6 +24,11 @@ export async function getEntitlements(db: Db, userId: string): Promise<string[]>
   const subs = await db.select().from(subscription).where(eq(subscription.userId, userId));
   for (const s of subs) {
     if (!(ENTITLED_STATUSES as string[]).includes(s.status)) continue;
+    // Backstop for a missed expiry/deactivation webhook: once the paid
+    // period (plus a grace window) has passed, stop granting access even
+    // if the status column never moved. A null period end means the
+    // provider never reported one — trust status alone in that case.
+    if (s.currentPeriodEnd && s.currentPeriodEnd.getTime() + PERIOD_GRACE_MS < Date.now()) continue;
     for (const e of getPlan(s.planKey)?.entitlements ?? []) grants.add(e);
   }
 

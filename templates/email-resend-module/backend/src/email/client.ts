@@ -15,6 +15,8 @@ export type EmailEnv = {
   // configured yet" themselves — sendEmail() falls back to logging
   // instead of sending (see below) whenever this is missing.
   RESEND_API_KEY?: string;
+  // Only used to detect a local dev server for the log-only fallback.
+  FRONTEND_URL?: string;
   // "Name <address@domain>" or a bare address. Resend requires the
   // domain to be verified before it will send from it — until then,
   // use the sandbox address `onboarding@resend.dev`, which only
@@ -46,17 +48,35 @@ export type SendEmailArgs = {
 // call itself is inside the try/catch below, so a Resend outage can't
 // turn into an uncaught rejection failing whatever real request
 // triggered the email.
+// The fallback log includes the message body — which carries sign-in
+// codes and invitation links — so only emit it on a local dev server.
+// In any deployed environment (FRONTEND_URL not localhost) log just the
+// fact that mail wasn't sent, never the credential-bearing content.
+function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
+  try {
+    const host = new URL(env.FRONTEND_URL ?? "").hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 export async function sendEmail(env: EmailEnv, { to, subject, html, text }: SendEmailArgs): Promise<boolean> {
   if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
-    console.log(
-      `[email] RESEND_API_KEY/EMAIL_FROM not configured — logging instead of sending.\nto: ${to}\nsubject: ${subject}\n${text ?? html}`
-    );
+    if (isLocalDev(env)) {
+      console.log(
+        `[email] RESEND_API_KEY/EMAIL_FROM not configured — logging instead of sending.\nto: ${to}\nsubject: ${subject}\n${text ?? html}`
+      );
+    } else {
+      console.error(`[email] RESEND_API_KEY/EMAIL_FROM not configured — "${subject}" was NOT sent (body not logged outside local dev).`);
+    }
     return false;
   }
 
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: {
         Authorization: `Bearer ${env.RESEND_API_KEY}`,
         "Content-Type": "application/json",

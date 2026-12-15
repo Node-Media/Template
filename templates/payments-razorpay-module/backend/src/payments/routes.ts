@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { eq } from "drizzle-orm";
 import type { AuthEnv } from "../auth/auth";
 import { getAuth } from "../auth/auth";
 import { getDb } from "../db/client";
@@ -20,6 +21,32 @@ import { applyRazorpayWebhookEvent, type RazorpayWebhookEvent } from "./webhook-
 import type { PaymentEmailEnv } from "./emails";
 
 type Bindings = AuthEnv & RazorpayEnv & PaymentEmailEnv;
+
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+
+// Reads a webhook body as text, refusing anything over the cap before
+// (Content-Length) or while (streamed) buffering it — this runs before
+// signature verification, so it's reachable by unauthenticated callers.
+async function readWebhookBody(req: Request): Promise<string | null> {
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_WEBHOOK_BODY_BYTES) return null;
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_WEBHOOK_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
 
 // Tenant-mode-agnostic (see the Whop module's routes.ts for the full
 // rationale) — a payment is attributed to the signed-in user via
@@ -179,8 +206,9 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
   })
   .post("/webhook", async (c) => {
     // Read as text FIRST — verifyRazorpayWebhook() signs the exact raw
-    // bytes Razorpay sent.
-    const rawBody = await c.req.text();
+    // bytes Razorpay sent. Size-capped: this runs pre-verification.
+    const rawBody = await readWebhookBody(c.req.raw);
+    if (rawBody === null) return c.json({ error: "Payload too large" }, 413);
     const verified = await verifyRazorpayWebhook(
       c.env,
       c.req.header("x-razorpay-signature") ?? null,
@@ -194,14 +222,28 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     } catch {
       return c.json({ error: "Malformed body" }, 400);
     }
+    if (!event || typeof event.event !== "string") {
+      return c.json({ error: "Malformed event" }, 400);
+    }
 
-    // Idempotency: Razorpay retries failed deliveries. The unique id is
-    // the X-Razorpay-Event-Id header (not a body field); fall back to
-    // the signature (a deterministic HMAC over the body) if it's absent.
-    const eventId =
-      c.req.header("x-razorpay-event-id") ?? (c.req.header("x-razorpay-signature") as string);
+    // Replay window. The HMAC covers only the body, so the body's own
+    // `created_at` is the one trustworthy timestamp. Razorpay retries for
+    // up to 24h; anything older than that is a replay, not a retry.
+    if (typeof event.created_at === "number") {
+      const ageSec = Date.now() / 1000 - event.created_at;
+      if (ageSec > 25 * 60 * 60 || ageSec < -5 * 60) {
+        return c.json({ error: "Event outside replay window" }, 400);
+      }
+    }
 
-    const [inserted] = await getDb(c.env)
+    // Idempotency key = hash of the SIGNED body. The X-Razorpay-Event-Id
+    // header is NOT covered by the signature, so anyone holding one valid
+    // delivery could replay it with a fresh header value and sidestep
+    // dedup; the body hash can't be changed without breaking the HMAC.
+    const eventId = `rzp_${await sha256Hex(rawBody)}`;
+
+    const db = getDb(c.env);
+    const [inserted] = await db
       .insert(webhookEvent)
       .values({ id: eventId, provider: "razorpay", type: event.event })
       .onConflictDoNothing({ target: webhookEvent.id })
@@ -211,16 +253,26 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
       return c.json({ ok: true, duplicate: true });
     }
 
-    // First sighting only. Isolated so a handler bug can't 500 the
-    // webhook into an endless Razorpay retry (the event is already
-    // recorded).
+    // If the handler fails, un-record the event and return 500 so
+    // Razorpay retries — otherwise a transient error would be deduped
+    // away and the entitlement / email never applied. Handlers are
+    // idempotent (upserts keyed on provider ids; purchases dedupe on
+    // payment id).
     try {
-      await applyRazorpayWebhookEvent(getDb(c.env), c.env, event);
+      await applyRazorpayWebhookEvent(db, c.env, event);
     } catch (err) {
-      console.error(
-        `[payments] razorpay handler error for ${event.event} (${eventId}): ${String(err)}`
-      );
+      console.error(`[payments] razorpay handler error for ${event.event} (${eventId}): ${String(err)}`);
+      await db
+        .delete(webhookEvent)
+        .where(eq(webhookEvent.id, eventId))
+        .catch((e) => console.error(`[payments] could not release webhook event: ${String(e)}`));
+      return c.json({ error: "Handler failed" }, 500);
     }
 
     return c.json({ ok: true });
   });
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
