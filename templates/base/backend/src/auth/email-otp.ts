@@ -16,11 +16,9 @@ import { sendEmail, type EmailEnv } from "../email/client";
 //        true), and sets the same HTTP-only session cookie Google
 //        sign-in does. No token ever reaches frontend JS.
 //
-// No schema changes. Because auth.ts configures secondaryStorage (KV),
-// Better Auth keeps verification values — these codes included — in
-// RATE_LIMIT_KV with a TTL matching expiresIn, NOT in the Postgres
-// `verification` table (same as sessions; see the secondaryStorage
-// comment in auth.ts). An empty `verification` table is expected.
+// No schema changes. Codes are stored in the Postgres `verification`
+// table (auth.ts configures no secondaryStorage), so consuming a code
+// is a database delete rather than a racy KV read-then-delete.
 export function emailOtpPlugin(env: EmailEnv) {
   return emailOTP({
     otpLength: 6,
@@ -36,8 +34,8 @@ export function emailOtpPlugin(env: EmailEnv) {
     storeOTP: "hashed",
     // The plugin's own per-endpoint limit (on top of the global
     // rateLimit in auth.ts), per IP (cf-connecting-ip — see
-    // advanced.ipAddress in auth.ts), backed by the same KV
-    // secondaryStorage. Applies separately to EACH email-otp endpoint:
+    // advanced.ipAddress in auth.ts), backed by the KV rate limiter
+    // (rateLimit.customStorage). Applies separately to EACH email-otp endpoint:
     // 3 code sends per minute (stops mail-bombing an address through
     // your sender reputation) AND 3 sign-in attempts per minute (on top
     // of allowedAttempts above). KV's minimum TTL is 60s, so the window

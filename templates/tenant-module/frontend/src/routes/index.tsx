@@ -77,16 +77,11 @@ function SignedIn({ userEmail }: { userEmail: string }) {
 
   // Bug 2 fix: use Better Auth's own organization.setActive() — not a
   // custom backend write. An earlier version of this template wrote
-  // session.activeOrganizationId directly with Drizzle, which looked
-  // like a reasonable workaround but is actually always wrong once
-  // secondaryStorage (KV) is configured (see the comment on
-  // secondaryStorage in auth.ts): Better Auth's getSession() reads the
-  // session from KV, not Postgres, whenever a KV entry exists, so a
-  // raw DB write is invisible to every subsequent read — the switch
-  // looks like it worked (the write succeeds) but the very next
-  // request still resolves the old org. organization.setActive() goes
-  // through Better Auth's own updateSession(), which updates
-  // whichever store is authoritative (KV here) instead of guessing.
+  // session.activeOrganizationId directly with Drizzle. That was
+  // invisible to Better Auth while sessions were kept in KV
+  // (secondaryStorage), and sessions now live in Postgres, but the
+  // direct write still bypasses Better Auth's session update and cookie
+  // handling, so keep going through setActive().
   //
   // Still force a full page reload after — not client-side router
   // navigation, which would just read the stale in-memory session.

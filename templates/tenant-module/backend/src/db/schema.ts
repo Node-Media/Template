@@ -29,10 +29,9 @@ export const session = pgTable(
     ipAddress: text("ip_address"),
     userAgent: text("user_agent"),
     // Which org the user is currently "in". Written by Better Auth's
-    // own organization.setActive() (see Bug 2 in docs/AGENT_RULES.md
-    // for why a direct write here is a no-op once secondaryStorage is
-    // configured — Better Auth reads sessions from there, not this
-    // column, whenever a KV entry exists).
+    // own organization.setActive() (see Bug 2 in docs/AGENT_RULES.md).
+    // Sessions live in this table (no secondaryStorage), but still go
+    // through Better Auth's API rather than writing the column directly.
     activeOrganizationId: text("active_organization_id"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at").notNull().defaultNow(),

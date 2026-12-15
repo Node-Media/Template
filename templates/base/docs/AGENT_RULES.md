@@ -68,14 +68,12 @@ setup isn't finished, not silently degraded to raw-connection speed.
 still reflects the old org on the next request — most confusingly,
 often after having appeared to work for a previous switch.
 **Cause (the wrong fix, don't do this):** writing
-`session.activeOrganizationId` directly to Postgres with Drizzle. This
-looks reasonable but is silently a no-op once `secondaryStorage` (KV)
-is configured for rate limiting (see below) — Better Auth's
-`getSession()`/`findSession()` reads the session from KV first and
-only ever falls back to Postgres if the KV entry is missing entirely,
-so a raw DB write is invisible to every subsequent read. The write
-succeeds, `session` table changes, and the app still shows the old
-org.
+`session.activeOrganizationId` directly to Postgres with Drizzle. While
+sessions were kept in KV (`secondaryStorage`) this was silently a no-op:
+Better Auth read the session from KV first, so the raw DB write was
+invisible. Sessions now live in Postgres, so the write would take
+effect, but it still bypasses Better Auth's `updateSession()` and cookie
+handling — don't do it.
 **Fix:** always switch orgs through Better Auth's own
 `organization.setActive({ organizationId })` client call (see
 `frontend/src/routes/index.tsx`), never a custom backend write — it
@@ -124,21 +122,23 @@ which doesn't share state across Cloudflare Workers isolates. A single
 long-lived `wrangler dev` process masks this in local dev.
 **Fix:** `backend/src/auth/rate-limit-storage.ts` backs the rate
 limiter with the `RATE_LIMIT_KV` binding (see `wrangler.toml`) via
-`secondaryStorage`. Run `wrangler kv namespace create RATE_LIMIT_KV`
+`rateLimit.customStorage`. Run `wrangler kv namespace create RATE_LIMIT_KV`
 and put the real id in `wrangler.toml` before deploying — the
 placeholder id only works for local `wrangler dev`.
-**Encoding requirement:** `increment()` in `rate-limit-storage.ts` is a
+**Encoding requirement:** `consume()` in `rate-limit-storage.ts` is a
 FIXED window — it stores `{ count, resetAt }` and never pushes `resetAt`
 back. Don't "simplify" it to re-put the counter with a fresh
 `expirationTtl` on every call: that makes the window slide, so any IP
 with at least one request per window (an office behind one NAT) never
 resets and is eventually locked out of sign-in indefinitely.
-**Side effect to know about:** configuring `secondaryStorage` makes
-Better Auth use it as the session store too, not just for rate limits
-— session reads and writes go through KV, and (unless
-`session.storeSessionInDatabase` is explicitly enabled) the `session`
-table in Postgres is never written to at all. Never write to it
-directly expecting `getSession()` to see the change — see Bug 2.
+**Known limits:** KV has no atomic increment and is eventually
+consistent across locations, so a tight burst can slip a few requests
+past a limit. That's accepted for abuse throttling.
+**Where sessions and codes live:** in Postgres (`session` and
+`verification` tables), NOT in KV. Do not add `secondaryStorage` to
+`auth.ts`: Better Auth would then move sessions and email-OTP values
+into it, and KV can't consume a one-time code atomically or revoke a
+session immediately. KV is only the rate limiter's store.
 
 ### Better Auth schema drift on upgrade
 **Symptom:** `BetterAuthError: The field "X" does not exist in the

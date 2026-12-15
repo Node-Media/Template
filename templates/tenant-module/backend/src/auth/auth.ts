@@ -3,7 +3,7 @@ import { organization } from "better-auth/plugins";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import type { Db } from "../db/client";
 import * as schema from "../db/schema";
-import { createKvSecondaryStorage } from "./rate-limit-storage";
+import { createKvRateLimitStorage } from "./rate-limit-storage";
 import type { EmailEnv } from "../email/client";
 // @auth:email-otp:start
 import { emailOtpPlugin } from "./email-otp";
@@ -51,31 +51,24 @@ export function getAuth(env: AuthEnv, db: Db) {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BACKEND_URL,
     trustedOrigins: [env.FRONTEND_URL],
-    // Default rate limiting is enabled-in-production but backed by
-    // in-memory storage, which is a no-op across Workers isolates.
-    // KV is used instead (see rate-limit-storage.ts). KV's minimum
-    // TTL is 60s, so the window can't go below that.
-    //
-    // Configuring secondaryStorage has a side effect beyond rate
-    // limiting: Better Auth also uses it as the session store.
-    // findSession() checks secondaryStorage FIRST and returns whatever
-    // it finds there, only ever falling back to Postgres if the KV
-    // entry is missing entirely (session.storeSessionInDatabase is
-    // off by default, so with secondaryStorage configured, sessions
-    // are never written to Postgres at all — the `session` table
-    // stays empty). This matters everywhere session state is read or
-    // mutated: never write to the session table directly (with
-    // Drizzle or raw SQL) expecting getSession() to see it — it won't.
-    // Always go through Better Auth's own APIs (e.g.
+    // No `secondaryStorage` on purpose: with it configured Better Auth
+    // moves sessions AND verification values (email codes) out of
+    // Postgres into that store. KV can't consume a one-time code
+    // atomically or revoke a session immediately, so sessions and codes
+    // stay in the `session` / `verification` tables. Session state
+    // (including activeOrganizationId) is therefore in Postgres, but
+    // still change it only through Better Auth's own APIs (e.g.
     // organization.setActive() on the frontend, see
-    // frontend/src/routes/index.tsx), which update KV via
-    // updateSession() correctly.
-    secondaryStorage: createKvSecondaryStorage(env.RATE_LIMIT_KV),
+    // frontend/src/routes/index.tsx) so its hooks and cookie handling run.
+    //
+    // Only the rate limiter uses KV (see rate-limit-storage.ts): the
+    // default in-memory store is a no-op across Workers isolates. KV's
+    // minimum TTL is 60s, so the window can't go below that.
     rateLimit: {
       enabled: true,
       window: 60,
       max: 30,
-      storage: "secondary-storage",
+      customStorage: createKvRateLimitStorage(env.RATE_LIMIT_KV),
     },
     // @auth:google:start
     socialProviders: {
@@ -90,8 +83,8 @@ export function getAuth(env: AuthEnv, db: Db) {
     //
     // cookieCache is deliberately OFF here (unlike the base template):
     // it caches the whole session+user payload inside the signed
-    // cookie itself, decoupled from the session store (Postgres or,
-    // as above, KV) for up to `maxAge`. With it on, switching orgs via
+    // cookie itself, decoupled from the session store (Postgres) for up
+    // to `maxAge`. With it on, switching orgs via
     // organization.setActive() followed by a reload can still read the
     // stale cached cookie instead of the session we just updated,
     // silently reproducing Bug 2 through a different mechanism. Every
@@ -122,7 +115,7 @@ export function getAuth(env: AuthEnv, db: Db) {
     },
     // Org creation/membership/invitations. Switch orgs via the
     // plugin's own client-side organization.setActive() (never a
-    // custom DB write — see the secondaryStorage comment above) and
+    // custom DB write — see the session comment above) and
     // always follow it with a full page reload (Bug 2): client-side
     // router navigation reads the stale in-memory session, and a
     // same-URL `location.href = location.href` reassignment is a

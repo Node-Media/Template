@@ -13,6 +13,7 @@ BACKEND_URL = "http://localhost:8787"
 
 # Backs Better Auth's rate limiter (in-memory storage is a no-op across
 # Workers isolates — see backend/src/auth/rate-limit-storage.ts).
+# Used ONLY for rate limiting; sessions and email codes live in Postgres.
 # `wrangler dev` simulates this locally regardless of `id`. Before
 # deploying, run `wrangler kv namespace create RATE_LIMIT_KV` and
 # replace `id` below with the namespace id it prints.

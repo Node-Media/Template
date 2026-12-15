@@ -6,15 +6,14 @@ calls `authClient.emailOtp.sendVerificationOtp({ email, type: "sign-in" })`,
 then `authClient.signIn.emailOtp({ email, otp })`. The second call sets
 the same HTTP-only session cookie as any other sign-in method; the
 user row is created on first sign-in with `emailVerified = true`. No
-schema changes. Codes live in KV (`RATE_LIMIT_KV`, via
-`secondaryStorage`) with a TTL, not in the Postgres `verification`
-table — that table staying empty is expected, same as `session`.
+schema changes. Codes live in the Postgres `verification` table
+(hashed, with an expiry), not in KV.
 **Settings, and why:** 6 digits, 5-minute expiry, 3 wrong attempts
 per code, stored hashed (a DB leak doesn't expose live codes), and
 per IP: max 3 code sends AND max 3 sign-in attempts per minute, each
 counted separately, on top of the global auth limit (stops
 mail-bombing an address through your sender reputation; backed by the
-same KV `secondaryStorage` — KV's 60s minimum TTL means the window
+KV rate limiter (`rateLimit.customStorage`) — KV's 60s minimum TTL means the window
 can't go lower). The IP comes from `cf-connecting-ip`
 (`advanced.ipAddress` in `auth.ts`); without that, Workers has no
 client IP and every user would share ONE bucket — 3 sends per minute

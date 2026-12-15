@@ -2,7 +2,7 @@ import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import type { Db } from "../db/client";
 import * as schema from "../db/schema";
-import { createKvSecondaryStorage } from "./rate-limit-storage";
+import { createKvRateLimitStorage } from "./rate-limit-storage";
 import type { EmailEnv } from "../email/client";
 // @auth:email-otp:start
 import { emailOtpPlugin } from "./email-otp";
@@ -48,16 +48,20 @@ export function getAuth(env: AuthEnv, db: Db) {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BACKEND_URL,
     trustedOrigins: [env.FRONTEND_URL],
-    // Default rate limiting is enabled-in-production but backed by
-    // in-memory storage, which is a no-op across Workers isolates.
-    // KV is used instead (see rate-limit-storage.ts). KV's minimum
-    // TTL is 60s, so the window can't go below that.
-    secondaryStorage: createKvSecondaryStorage(env.RATE_LIMIT_KV),
+    // No `secondaryStorage` on purpose: with it configured Better Auth
+    // moves sessions AND verification values (email codes) out of
+    // Postgres into that store. KV can't consume a one-time code
+    // atomically or revoke a session immediately, so sessions and codes
+    // stay in the `session` / `verification` tables.
+    //
+    // Only the rate limiter uses KV (see rate-limit-storage.ts): the
+    // default in-memory store is a no-op across Workers isolates. KV's
+    // minimum TTL is 60s, so the window can't go below that.
     rateLimit: {
       enabled: true,
       window: 60,
       max: 30,
-      storage: "secondary-storage",
+      customStorage: createKvRateLimitStorage(env.RATE_LIMIT_KV),
     },
     // @auth:google:start
     socialProviders: {
