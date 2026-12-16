@@ -5,6 +5,8 @@
 // (order_id). The webhook (POST /api/payments/webhook) is the source of
 // truth for entitlements; the /verify call here is only for immediate
 // UI feedback.
+import { apiClient } from "./api-client";
+
 declare global {
   interface Window {
     Razorpay?: new (options: Record<string, unknown>) => { open: () => void };
@@ -50,16 +52,16 @@ export async function startCheckout(res: unknown): Promise<void> {
   const options: Record<string, unknown> = {
     key: res.keyId ?? undefined,
     // Razorpay's success handler returns snake_case fields; POST them
-    // straight to /verify (the one place this module talks to its own
-    // API without the typed RPC client — it's the external-SDK
-    // callback boundary).
+    // straight to /verify through the typed RPC client.
     handler: async (r: Record<string, string>) => {
       try {
-        await fetch(`${import.meta.env.VITE_API_URL}/api/payments/verify`, {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(r),
+        await apiClient.api.payments.verify.$post({
+          json: {
+            razorpay_payment_id: r.razorpay_payment_id ?? "",
+            razorpay_signature: r.razorpay_signature ?? "",
+            razorpay_order_id: r.razorpay_order_id,
+            razorpay_subscription_id: r.razorpay_subscription_id,
+          },
         });
       } finally {
         window.location.reload();

@@ -1,4 +1,4 @@
-import { pgTable, text, timestamp, boolean } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, boolean, integer, bigint, index, uniqueIndex } from "drizzle-orm/pg-core";
 
 // Better Auth core tables. Shape must match what the Better Auth
 // Drizzle adapter expects — do not rename columns without checking
@@ -25,7 +25,7 @@ export const session = pgTable("session", {
   userAgent: text("user_agent"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
-});
+}, (table) => [index("session_user_id_idx").on(table.userId)]);
 
 export const account = pgTable("account", {
   id: text("id").primaryKey(),
@@ -49,7 +49,11 @@ export const account = pgTable("account", {
   password: text("password"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
-});
+}, (table) => [
+  // Better Auth 1.7 expects account identity unique per (issuer, accountId).
+  uniqueIndex("account_issuer_account_id_idx").on(table.issuer, table.accountId),
+  index("account_user_id_idx").on(table.userId),
+]);
 
 export const verification = pgTable("verification", {
   id: text("id").primaryKey(),
@@ -58,4 +62,15 @@ export const verification = pgTable("verification", {
   expiresAt: timestamp("expires_at").notNull(),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
+}, (table) => [index("verification_identifier_idx").on(table.identifier)]);
+
+// Atomic fixed-window counters for security-sensitive throttles (per-email
+// OTP sends/attempts, per-user expensive routes). See auth/throttle.ts —
+// one upsert statement per check, so concurrent requests can't race past a
+// limit the way a KV get-then-put can.
+export const authThrottle = pgTable("auth_throttle", {
+  key: text("key").primaryKey(),
+  count: integer("count").notNull(),
+  // epoch ms of the current window's start
+  windowStart: bigint("window_start", { mode: "number" }).notNull(),
 });

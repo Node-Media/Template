@@ -4,6 +4,7 @@ import { getDb } from "../db/client";
 import { publicPlans } from "./plans";
 import { getEntitlements } from "./entitlements";
 import { getActiveSubscriptionForUser, getPurchasesForUser } from "./subscription-store";
+import { hasSessionCookie } from "../auth/throttle";
 
 // Provider-agnostic payment reads. Each provider's payments/routes.ts
 // mounts this at the same base (`.route("/", commonPaymentsRoutes)`), so
@@ -14,6 +15,7 @@ import { getActiveSubscriptionForUser, getPurchasesForUser } from "./subscriptio
 export const commonPaymentsRoutes = new Hono<{ Bindings: AuthEnv }>()
   .get("/plans", (c) => c.json({ plans: publicPlans() }))
   .get("/subscription", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
@@ -43,6 +45,7 @@ export const commonPaymentsRoutes = new Hono<{ Bindings: AuthEnv }>()
     });
   })
   .get("/entitlements", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });

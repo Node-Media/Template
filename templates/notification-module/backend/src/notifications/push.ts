@@ -12,10 +12,24 @@ export type VapidEnv = {
   VAPID_SUBJECT?: string;
 };
 
-// Accepts only public https endpoints. Browsers hand out endpoints on the
-// push services' own hosts, so anything else (http, IP literals,
-// localhost, internal names, credentials in the URL) is an attempt to
-// aim the server's outbound fetch somewhere it shouldn't go.
+// The push services browsers actually hand out endpoints on. Checking the
+// hostname against this list (rather than trying to recognise "private"
+// hosts) is what makes the check sound: a name like 127.0.0.1.nip.io or a
+// DNS-rebinding domain looks public but resolves to an internal address,
+// and a Worker can't resolve DNS to check. If your users are on a browser
+// whose push service isn't listed, add its host suffix here.
+const PUSH_SERVICE_HOSTS = [
+  "fcm.googleapis.com", //            Chrome, Edge, Brave, Opera, Samsung Internet
+  "android.googleapis.com", //        legacy GCM endpoints
+  "updates.push.services.mozilla.com", // Firefox
+  "push.apple.com", //                Safari / iOS web push (web.push.apple.com)
+  "notify.windows.com", //            Windows Notification Service (legacy Edge)
+];
+
+// Accepts only https endpoints on a known push service. Anything else
+// (http, IP literals, localhost, internal names, lookalike domains,
+// credentials in the URL) is an attempt to aim the server's outbound
+// fetch somewhere it shouldn't go.
 export function isSafePushEndpoint(endpoint: string): boolean {
   if (endpoint.length > 2048) return false;
   let url: URL;
@@ -33,7 +47,7 @@ export function isSafePushEndpoint(endpoint: string): boolean {
   if (host.endsWith(".local") || host.endsWith(".internal")) return false;
   // IPv4 literal or IPv6 literal
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return false;
-  return true;
+  return PUSH_SERVICE_HOSTS.some((h) => host === h || host.endsWith("." + h));
 }
 
 type Sub = { endpoint: string; p256dh: string; auth: string };
@@ -83,9 +97,11 @@ export async function sendWebPush(db: Db, env: VapidEnv, sub: Sub): Promise<void
     } else if (res.status === 404 || res.status === 410) {
       await db.delete(pushSubscription).where(eq(pushSubscription.endpoint, sub.endpoint));
     } else if (!res.ok) {
-      console.error(
-        `[notifications] push ${res.status} for ${sub.endpoint.slice(0, 48)}…: ${await res.text().catch(() => "")}`
-      );
+      // Status only. The body comes from a third-party (and, before
+      // endpoint validation, attacker-chosen) server: don't buffer it or
+      // let it flood the logs.
+      console.error(`[notifications] push ${res.status} for ${new URL(sub.endpoint).host}`);
+      await res.body?.cancel().catch(() => {});
     }
   } catch (err) {
     console.error(`[notifications] push send failed: ${String(err)}`);

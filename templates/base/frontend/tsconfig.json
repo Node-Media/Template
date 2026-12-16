@@ -9,9 +9,10 @@
     // so react/react-dom must be listed explicitly here too, or JSX
     // typing breaks. @cloudflare/workers-types is needed to resolve
     // types like KVNamespace that show up through the type-only
-    // backend import in lib/api-client.ts — see the cross-folder-
+    // backend import in lib/api-client.ts (and "node" for the backend
+    // db/client.ts, which imports node:async_hooks) — see the cross-folder-
     // import gotcha this same file's comment describes.
-    "types": ["react", "react-dom", "@cloudflare/workers-types"],
+    "types": ["react", "react-dom", "@cloudflare/workers-types", "node"],
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,

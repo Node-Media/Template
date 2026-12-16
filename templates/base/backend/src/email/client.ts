@@ -30,7 +30,7 @@ export type SendEmailArgs = {
 // codes and invitation links — so only emit it on a local dev server.
 // In any deployed environment (FRONTEND_URL not localhost) log just the
 // fact that mail wasn't sent, never the credential-bearing content.
-function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
+export function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
   try {
     const host = new URL(env.FRONTEND_URL ?? "").hostname;
     return host === "localhost" || host === "127.0.0.1" || host === "[::1]";

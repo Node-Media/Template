@@ -43,10 +43,20 @@ the HMAC is computed over the exact raw bytes Razorpay sent, not a
 re-serialized copy, or every signature check fails even with the right
 secret.
 **Idempotency:** the `webhook_event` table (`backend/src/db/schema.ts`)
-records each event's id via `onConflictDoNothing()` — an atomic check,
-not a select-then-insert. Razorpay's unique id is the
-`X-Razorpay-Event-Id` header (not a body field); the handler falls back
-to the signature value if that header is ever missing.
+records each event via `onConflictDoNothing()` — an atomic check, not a
+select-then-insert. The key is a SHA-256 of the signed request body, NOT
+the `X-Razorpay-Event-Id` header: the HMAC covers only the body, so the
+header is attacker-controllable and a replay with a fresh header value
+would sidestep dedup. Events whose body `created_at` is more than 25h
+old (or in the future) are rejected as replays.
+**Ordering:** `subscription.lastEventAt` stores the provider-side time of
+the last event applied to each subscription. An event older than that is
+dropped (and sends no email), so a delayed `activated` can't undo a
+later `cancelled`. Never compare against our own `updatedAt` — that is
+processing time, not event time.
+**Failures retry:** if the handler throws, the `webhook_event` row is
+deleted and the webhook returns 500, so Razorpay's retry is processed
+instead of being deduped away. Keep handlers idempotent.
 
 **Frontend integration (not shipped — wire it yourself):** load
 `https://checkout.razorpay.com/v1/checkout.js`, call

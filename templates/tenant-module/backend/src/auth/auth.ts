@@ -3,10 +3,10 @@ import { organization } from "better-auth/plugins";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import type { Db } from "../db/client";
 import * as schema from "../db/schema";
-import { createKvRateLimitStorage } from "./rate-limit-storage";
+import { createRateLimitStorage } from "./rate-limit-storage";
 import type { EmailEnv } from "../email/client";
 // @auth:email-otp:start
-import { emailOtpPlugin } from "./email-otp";
+import { emailOtpPlugin, emailOtpThrottlePlugin } from "./email-otp";
 // @auth:email-otp:end
 import { sendInvitationEmail } from "./invitation-email";
 
@@ -51,6 +51,15 @@ export function getAuth(env: AuthEnv, db: Db) {
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BACKEND_URL,
     trustedOrigins: [env.FRONTEND_URL],
+    // @auth:email-otp:start
+    // The email-otp plugin also exposes POST /email-otp/check-verification-otp,
+    // which validates a code WITHOUT consuming it, and whose attempt
+    // counter is a plain read-then-update (not atomic): concurrent calls
+    // can all pass the attempt check and test many guesses against one
+    // code. Nothing in this template uses it (sign-in goes through
+    // /sign-in/email-otp, which consumes the code atomically), so turn it off.
+    disabledPaths: ["/email-otp/check-verification-otp"],
+    // @auth:email-otp:end
     // No `secondaryStorage` on purpose: with it configured Better Auth
     // moves sessions AND verification values (email codes) out of
     // Postgres into that store. KV can't consume a one-time code
@@ -68,7 +77,7 @@ export function getAuth(env: AuthEnv, db: Db) {
       enabled: true,
       window: 60,
       max: 30,
-      customStorage: createKvRateLimitStorage(env.RATE_LIMIT_KV),
+      customStorage: createRateLimitStorage(env.RATE_LIMIT_KV, db),
     },
     // @auth:google:start
     socialProviders: {
@@ -142,6 +151,7 @@ export function getAuth(env: AuthEnv, db: Db) {
       }),
       // @auth:email-otp:start
       emailOtpPlugin(env),
+      emailOtpThrottlePlugin(db),
       // @auth:email-otp:end
     ],
   });

@@ -1,10 +1,11 @@
 import { Hono } from "hono";
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, or, sql } from "drizzle-orm";
 import { getAuth, type AuthEnv } from "../auth/auth";
 import { getDb } from "../db/client";
 import { pushSubscription } from "../db/schema";
 import { isSafePushEndpoint } from "./push";
 import { listForUser, countUnread, markRead, markAllRead } from "./store";
+import { hasSessionCookie, userAllowed } from "../auth/throttle";
 
 const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 10;
 
@@ -15,6 +16,7 @@ const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 10;
 // in the in-app-only mode; the frontend simply never calls them).
 export const notificationRoutes = new Hono<{ Bindings: AuthEnv }>()
   .get("/list", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
@@ -26,6 +28,7 @@ export const notificationRoutes = new Hono<{ Bindings: AuthEnv }>()
     return c.json({ items, unread });
   })
   .post("/read", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
@@ -42,6 +45,7 @@ export const notificationRoutes = new Hono<{ Bindings: AuthEnv }>()
     return c.json({ ok: true });
   })
   .post("/push/subscribe", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
@@ -61,47 +65,64 @@ export const notificationRoutes = new Hono<{ Bindings: AuthEnv }>()
       return c.json({ error: "invalid keys" }, 400);
     }
 
-    // Cap rows per user so one account can't fan a single notification
-    // out into unbounded outbound requests. Re-subscribing an endpoint
-    // the user already owns doesn't count against the cap.
-    const [existing] = await db
-      .select({ id: pushSubscription.id })
-      .from(pushSubscription)
-      .where(
-        and(
-          eq(pushSubscription.endpoint, body.endpoint),
-          eq(pushSubscription.userId, session.user.id)
-        )
-      )
-      .limit(1);
-    if (!existing) {
-      const [row] = await db
-        .select({ value: count() })
-        .from(pushSubscription)
-        .where(eq(pushSubscription.userId, session.user.id));
-      if ((row?.value ?? 0) >= MAX_PUSH_SUBSCRIPTIONS_PER_USER) {
-        return c.json({ error: "Too many push subscriptions" }, 429);
-      }
+    if (!(await userAllowed(db, session.user.id, "push-subscribe", { window: 3600, max: 30 }))) {
+      return c.json({ error: "Too many requests" }, 429);
     }
 
-    // Keyed on endpoint (UNIQUE): re-subscribing the same browser, or a
-    // subscription that moved to a different signed-in user, converges.
-    await db
-      .insert(pushSubscription)
-      .values({
-        id: crypto.randomUUID(),
-        userId: session.user.id,
-        endpoint: body.endpoint,
-        p256dh: body.keys.p256dh,
-        auth: body.keys.auth,
-      })
-      .onConflictDoUpdate({
-        target: pushSubscription.endpoint,
-        set: { userId: session.user.id, p256dh: body.keys.p256dh, auth: body.keys.auth },
-      });
+    // Cap rows per user so one account can't fan a single notification
+    // out into unbounded outbound requests. The count-then-insert runs in
+    // a transaction holding a per-user advisory lock, so concurrent
+    // requests can't each see "9 of 10" and all insert.
+    const userId = session.user.id;
+    const result = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"push-sub:" + userId}))`);
+
+      const [mine] = await tx
+        .select({ id: pushSubscription.id })
+        .from(pushSubscription)
+        .where(and(eq(pushSubscription.endpoint, body.endpoint!), eq(pushSubscription.userId, userId)))
+        .limit(1);
+      if (!mine) {
+        const [row] = await tx
+          .select({ value: count() })
+          .from(pushSubscription)
+          .where(eq(pushSubscription.userId, userId));
+        if ((row?.value ?? 0) >= MAX_PUSH_SUBSCRIPTIONS_PER_USER) return "cap" as const;
+      }
+
+      // Keyed on endpoint (UNIQUE). An existing row for the same user is
+      // refreshed. A row owned by a DIFFERENT user is only taken over by a
+      // caller who also knows its `auth` secret — i.e. the same browser
+      // that created the subscription (it moved to another signed-in
+      // account). Someone who merely learned the endpoint URL can't claim
+      // it.
+      const claimed = await tx
+        .insert(pushSubscription)
+        .values({
+          id: crypto.randomUUID(),
+          userId,
+          endpoint: body.endpoint!,
+          p256dh: body.keys!.p256dh!,
+          auth: body.keys!.auth!,
+        })
+        .onConflictDoUpdate({
+          target: pushSubscription.endpoint,
+          set: { userId, p256dh: body.keys!.p256dh!, auth: body.keys!.auth! },
+          setWhere: or(
+            eq(pushSubscription.userId, userId),
+            eq(pushSubscription.auth, body.keys!.auth!)
+          ),
+        })
+        .returning({ id: pushSubscription.id });
+      return claimed.length > 0 ? ("ok" as const) : ("taken" as const);
+    });
+
+    if (result === "cap") return c.json({ error: "Too many push subscriptions" }, 429);
+    if (result === "taken") return c.json({ error: "Subscription belongs to another account" }, 409);
     return c.json({ ok: true });
   })
   .post("/push/unsubscribe", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });

@@ -13,6 +13,7 @@ import {
   UploadTooLargeError,
   type StorageEnv,
 } from "./client";
+import { hasSessionCookie, userAllowed } from "../auth/throttle";
 
 type Bindings = AuthEnv & StorageEnv;
 
@@ -35,10 +36,16 @@ type Bindings = AuthEnv & StorageEnv;
 // authenticated read route.
 export const filesRoutes = new Hono<{ Bindings: Bindings }>()
   .post("/me", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    // Uploads write to R2 (storage cost) and buffer up to 10 MB in the
+    // Worker: cap them per user.
+    if (!(await userAllowed(db, session.user.id, "upload", { window: 3600, max: 30 }))) {
+      return c.json({ error: "Too many uploads — try again later" }, 429);
+    }
 
     const contentType = parseAllowedContentType(c.req.header("content-type"));
     if (!contentType) {
@@ -62,6 +69,7 @@ export const filesRoutes = new Hono<{ Bindings: Bindings }>()
     return c.json({ ok: true });
   })
   .get("/me", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const auth = getAuth(c.env, getDb(c.env));
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
@@ -71,6 +79,7 @@ export const filesRoutes = new Hono<{ Bindings: Bindings }>()
     return fileResponse(object);
   })
   .delete("/me", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const auth = getAuth(c.env, getDb(c.env));
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);

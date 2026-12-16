@@ -4,6 +4,7 @@ import {
   upsertSubscription,
   setSubscriptionStatus,
   getSubscriptionByProviderId,
+  isStaleEvent,
   recordPurchase,
 } from "./subscription-store";
 import { sendPaymentEmail, type PaymentEmailEnv } from "./emails";
@@ -39,18 +40,15 @@ export async function applyRazorpayWebhookEvent(
   const pay = event.payload?.payment?.entity;
   const order = event.payload?.order?.entity;
 
-  // Out-of-order / replayed protection: a subscription event created
-  // before we last wrote that subscription is stale (an older
-  // "activated" must not resurrect a since-cancelled row).
+  // Provider-side event time (signed body field, epoch seconds). Used to
+  // order events per subscription: a delayed older event (an "activated"
+  // that arrives after a "cancelled") must not overwrite newer state, and
+  // must not trigger its email either. Compared against the last provider
+  // event time stored on the row, never against our own processing time.
+  const eventAt =
+    typeof event.created_at === "number" ? new Date(event.created_at * 1000) : undefined;
   if (event.event.startsWith("subscription.") && typeof sub?.id === "string") {
-    const known = await getSubscriptionByProviderId(db, sub.id);
-    if (
-      known &&
-      typeof event.created_at === "number" &&
-      event.created_at * 1000 < known.updatedAt.getTime()
-    ) {
-      return;
-    }
+    if (isStaleEvent(await getSubscriptionByProviderId(db, sub.id), eventAt)) return;
   }
 
   switch (event.event) {
@@ -112,6 +110,7 @@ export async function applyRazorpayWebhookEvent(
         planKey,
         status: "active",
         currentPeriodEnd: toDate(sub?.current_end),
+        eventAt,
       });
 
       const paidCount = typeof sub?.paid_count === "number" ? sub.paid_count : 0;
@@ -129,7 +128,7 @@ export async function applyRazorpayWebhookEvent(
       if (!subId) return;
       const existing = await getSubscriptionByProviderId(db, subId);
       if (!existing) return;
-      await setSubscriptionStatus(db, subId, "past_due");
+      await setSubscriptionStatus(db, subId, "past_due", { eventAt });
       await sendPaymentEmail(db, env, {
         kind: "payment_failed",
         userId: existing.userId,
@@ -154,6 +153,7 @@ export async function applyRazorpayWebhookEvent(
         planKey,
         status: existing.status as "trialing" | "active" | "past_due" | "canceled" | "expired",
         currentPeriodEnd: toDate(sub?.current_end),
+        eventAt,
       });
       return;
     }
@@ -162,7 +162,7 @@ export async function applyRazorpayWebhookEvent(
       const subId = typeof sub?.id === "string" ? sub.id : "";
       if (!subId) return;
       const existing = await getSubscriptionByProviderId(db, subId);
-      await setSubscriptionStatus(db, subId, "canceled");
+      await setSubscriptionStatus(db, subId, "canceled", { eventAt });
       if (existing) {
         await sendPaymentEmail(db, env, {
           kind: "subscription_canceled",
@@ -176,7 +176,7 @@ export async function applyRazorpayWebhookEvent(
     case "subscription.completed": {
       const subId = typeof sub?.id === "string" ? sub.id : "";
       if (!subId) return;
-      await setSubscriptionStatus(db, subId, "expired");
+      await setSubscriptionStatus(db, subId, "expired", { eventAt });
       return;
     }
 

@@ -37,6 +37,13 @@ check fails even with the right secret.
 records each event's Whop-assigned id via `onConflictDoNothing()` — an
 atomic check, not a select-then-insert, since Whop delivers every
 event at least once and can send the same one twice.
+**Ordering:** `subscription.lastEventAt` holds the provider-side time of
+the last event applied to each membership (`event.timestamp`, else the
+signed `webhook-timestamp` header). An older event arriving late — an
+`membership.activated` or `invoice.paid` after a `membership.deactivated`
+— is dropped and sends no email. If the handler throws, the
+`webhook_event` row is deleted and the webhook returns 500 so Whop's
+retry is processed; keep handlers idempotent.
 **Checkout `mode`:** `createCheckoutSession()` hardcodes `mode: "payment"`
 — Whop's `checkout_configurations` endpoint requires it and `"payment"`
 is the only valid value for a plan-based checkout.

@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createMiddleware } from "hono/factory";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import * as schema from "./schema";
@@ -38,7 +40,36 @@ export function getDb(env: DbEnv) {
     prepare: false,
     fetch_types: false,
   });
+  // Track it so closeDbAfterRequest() can end it once the response is on
+  // its way (no-op outside a request, e.g. scripts).
+  requestClients.getStore()?.push(client);
   return drizzle(client, { schema });
+}
+
+// Per-request registry of the postgres.js clients getDb() opened. This is
+// request-scoped (AsyncLocalStorage), NOT a module-scope client cache, so
+// it doesn't reintroduce Bug 1. Without it every request leaves a client
+// open until the isolate is evicted.
+const requestClients = new AsyncLocalStorage<{ end: () => Promise<void> }[]>();
+
+// Mount first in the Hono chain. Ends every client opened during the
+// request via waitUntil() so closing never delays the response.
+export function closeDbAfterRequest() {
+  return createMiddleware(async (c, next) => {
+    const clients: { end: () => Promise<void> }[] = [];
+    await requestClients.run(clients, async () => {
+      try {
+        await next();
+      } finally {
+        const closing = Promise.allSettled(clients.map((cl) => cl.end()));
+        try {
+          c.executionCtx.waitUntil(closing);
+        } catch {
+          // No ExecutionContext (e.g. app.request() in tests) — just let it run.
+        }
+      }
+    });
+  });
 }
 
 export type Db = ReturnType<typeof getDb>;

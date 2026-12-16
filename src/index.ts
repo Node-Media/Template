@@ -380,6 +380,9 @@ function splicePaymentsSchemaIntoSchema(content: string): string {
     '  status: text("status").notNull(),',
     '  currentPeriodEnd: timestamp("current_period_end"),',
     '  cancelAtPeriodEnd: boolean("cancel_at_period_end").notNull().default(false),',
+    '  // Provider-side time of the last event applied to this row (orders',
+    '  // out-of-order webhooks; see subscription-store.ts).',
+    '  lastEventAt: timestamp("last_event_at"),',
     '  createdAt: timestamp("created_at").notNull().defaultNow(),',
     '  updatedAt: timestamp("updated_at").notNull().defaultNow(),',
     "});",
@@ -629,6 +632,22 @@ function extractResourceId(output: string): string | null {
 // wrangler version pinned in templates/base/backend/package.json.
 const WRANGLER_PKG = "wrangler@4.157.0";
 
+function passwordOf(url: string): string {
+  try {
+    return decodeURIComponent(new URL(url).password);
+  } catch {
+    return "";
+  }
+}
+
+function redactSecrets(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) out = out.split(secret).join("<redacted>");
+  }
+  return out;
+}
+
 async function setupCloudflareResources(
   targetDir: string,
   databaseUrl: string,
@@ -706,7 +725,12 @@ async function setupCloudflareResources(
         cf.stop("Created Hyperdrive config");
       } else {
         cf.stop("Couldn't create Hyperdrive config");
-        p.log.warn(hdResult.stdout.trim() || "wrangler hyperdrive create produced no output.");
+        // Output can echo the connection string (and its password) back —
+        // scrub both before it reaches the terminal.
+        p.log.warn(
+          redactSecrets(hdResult.stdout.trim(), [databaseUrl, passwordOf(databaseUrl)]) ||
+            "wrangler hyperdrive create produced no output."
+        );
       }
     }
 
@@ -892,9 +916,10 @@ async function main() {
     return typeof answer === "string" ? answer.trim() : "";
   }
 
-  const dbUrlAnswer = await p.text({
+  // Masked input: the URL embeds the database password, and plain-text
+  // prompts echo into the terminal / scrollback / screen recordings.
+  const dbUrlAnswer = await p.password({
     message: "Postgres DATABASE_URL (Neon or Supabase) — Enter to skip",
-    placeholder: "postgresql://user:pass@host:5432/db",
   });
   if (p.isCancel(dbUrlAnswer)) {
     p.cancel("Cancelled.");
@@ -939,7 +964,11 @@ async function main() {
       .filter(Boolean)
       .join(" + ");
     const cfAnswer = await p.confirm({
-      message: `Set up a real ${resourceList} on your Cloudflare account now? (needs \`wrangler login\`)`,
+      message:
+        `Set up a real ${resourceList} on your Cloudflare account now? (needs \`wrangler login\`)` +
+        (databaseUrl
+          ? "\n  Note: wrangler only accepts the DB URL as a command-line argument, so it is briefly visible to other users of this machine (e.g. via `ps`). Skip this on a shared machine and run `wrangler hyperdrive create` yourself."
+          : ""),
       initialValue: false,
     });
     if (p.isCancel(cfAnswer)) {

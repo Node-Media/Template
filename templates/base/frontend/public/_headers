@@ -1,0 +1,9 @@
+# Served by Cloudflare Pages / Workers static assets (and ignored by
+# `vite dev`, which needs inline scripts for hot reload — so this CSP
+# never gets in the way locally). Tighten `connect-src` to your real API
+# origin once you know it (e.g. https://api.example.com).
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()

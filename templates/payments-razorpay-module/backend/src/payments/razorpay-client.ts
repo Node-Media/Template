@@ -12,6 +12,24 @@
 //   - the webhook signature is keyed with RAZORPAY_WEBHOOK_SECRET, a
 //     separate value you choose in the dashboard (Settings > Webhooks)
 // Don't mix them up — a webhook verified against KEY_SECRET always fails.
+
+// Short, safe summary of a provider error response for logs: just the
+// error code / description (truncated), never the whole body — provider
+// error payloads can echo request data such as notes, user ids and emails.
+async function errorSummary(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).slice(0, 4000);
+    const j = JSON.parse(text) as Record<string, any>;
+    const e = (j.error ?? j) as Record<string, unknown>;
+    const parts = [e.code, e.description ?? e.message]
+      .filter((v) => typeof v === "string" && v)
+      .join(": ");
+    return parts.slice(0, 200);
+  } catch {
+    return "";
+  }
+}
+
 export type RazorpayEnv = {
   // Publishable — Razorpay Checkout uses this in the browser, so the
   // /checkout route hands it back to the frontend in its response.
@@ -82,7 +100,7 @@ export async function createOrder(
       }),
     });
     if (!res.ok) {
-      console.error(`[payments] Razorpay orders error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Razorpay orders error ${res.status}: ${await errorSummary(res)}`);
       return null;
     }
     const data = (await res.json()) as RazorpayOrder;
@@ -155,7 +173,7 @@ export async function createSubscription(
       }),
     });
     if (!res.ok) {
-      console.error(`[payments] Razorpay subscriptions error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Razorpay subscriptions error ${res.status}: ${await errorSummary(res)}`);
       return null;
     }
     return (await res.json()) as RazorpaySubscription;
@@ -182,7 +200,7 @@ export async function cancelSubscription(
       body: JSON.stringify({ cancel_at_cycle_end: cancelAtCycleEnd ? 1 : 0 }),
     });
     if (!res.ok) {
-      console.error(`[payments] Razorpay cancel error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Razorpay cancel error ${res.status}: ${await errorSummary(res)}`);
       return false;
     }
     return true;
@@ -214,7 +232,7 @@ export async function changeSubscriptionPlan(
       }),
     });
     if (!res.ok) {
-      console.error(`[payments] Razorpay update error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Razorpay update error ${res.status}: ${await errorSummary(res)}`);
       return false;
     }
     return true;
@@ -235,7 +253,7 @@ export async function getSubscription(
       headers: { Authorization: basicAuth(env) },
     });
     if (!res.ok) {
-      console.error(`[payments] Razorpay get subscription error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Razorpay get subscription error ${res.status}: ${await errorSummary(res)}`);
       return null;
     }
     return (await res.json()) as RazorpaySubscription;

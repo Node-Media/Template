@@ -4,6 +4,24 @@
 // dependencies that aren't. Signature verification below uses Web
 // Crypto (crypto.subtle), which Workers supports natively — no
 // Node `crypto` import either.
+
+// Short, safe summary of a provider error response for logs: just the
+// error code / description (truncated), never the whole body — provider
+// error payloads can echo request data such as notes, user ids and emails.
+async function errorSummary(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).slice(0, 4000);
+    const j = JSON.parse(text) as Record<string, any>;
+    const e = (j.error ?? j) as Record<string, unknown>;
+    const parts = [e.code, e.description ?? e.message]
+      .filter((v) => typeof v === "string" && v)
+      .join(": ");
+    return parts.slice(0, 200);
+  } catch {
+    return "";
+  }
+}
+
 export type WhopEnv = {
   WHOP_API_KEY?: string;
   WHOP_WEBHOOK_SECRET?: string;
@@ -62,7 +80,7 @@ export async function createCheckoutSession(
       }),
     });
     if (!res.ok) {
-      console.error(`[payments] Whop checkout_configurations error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Whop checkout_configurations error ${res.status}: ${await errorSummary(res)}`);
       return null;
     }
     const data = (await res.json()) as { id: string; purchase_url: string };
@@ -101,7 +119,7 @@ export async function cancelMembership(
       body: JSON.stringify({ cancellation_mode: mode }),
     });
     if (!res.ok) {
-      console.error(`[payments] Whop cancel membership error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Whop cancel membership error ${res.status}: ${await errorSummary(res)}`);
       return false;
     }
     return true;
@@ -125,7 +143,7 @@ export async function getMembership(
       headers: { Authorization: `Bearer ${env.WHOP_API_KEY}` },
     });
     if (!res.ok) {
-      console.error(`[payments] Whop get membership error ${res.status}: ${await res.text()}`);
+      console.error(`[payments] Whop get membership error ${res.status}: ${await errorSummary(res)}`);
       return null;
     }
     return (await res.json()) as Record<string, unknown>;

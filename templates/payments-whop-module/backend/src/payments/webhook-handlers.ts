@@ -5,6 +5,7 @@ import {
   setSubscriptionStatus,
   setCancelAtPeriodEnd,
   getSubscriptionByProviderId,
+  isStaleEvent,
   recordPurchase,
 } from "./subscription-store";
 import { sendPaymentEmail, type PaymentEmailEnv } from "./emails";
@@ -13,6 +14,8 @@ import { cancelMembership, type WhopEnv } from "./whop-client";
 export type WhopWebhookEvent = {
   id: string;
   type: string;
+  // ISO time the provider emitted the event, when present in the payload.
+  timestamp?: string;
   data?: Record<string, any>;
 };
 
@@ -39,7 +42,12 @@ type HandlerEnv = WhopEnv & PaymentEmailEnv;
 export async function applyWhopWebhookEvent(
   db: Db,
   env: HandlerEnv,
-  event: WhopWebhookEvent
+  event: WhopWebhookEvent,
+  // When the PROVIDER says the event happened (see eventTime() in
+  // routes.ts). Orders writes per membership: an older event that arrives
+  // late (an "activated"/"invoice.paid" after a "deactivated") is dropped
+  // instead of overwriting newer state or re-sending its email.
+  eventAt?: Date
 ): Promise<void> {
   const data = event.data ?? {};
   const metadata: Record<string, string> = (data.metadata as Record<string, string>) ?? {};
@@ -56,7 +64,9 @@ export async function applyWhopWebhookEvent(
         "";
       if (!planKey) return;
 
-      const isNew = !(await getSubscriptionByProviderId(db, membershipId));
+      const known = await getSubscriptionByProviderId(db, membershipId);
+      if (isStaleEvent(known, eventAt)) return;
+      const isNew = !known;
       await upsertSubscription(db, {
         provider: "whop",
         providerSubscriptionId: membershipId,
@@ -65,6 +75,7 @@ export async function applyWhopWebhookEvent(
         status: "active",
         currentPeriodEnd: toDate(data.renewal_period_end),
         cancelAtPeriodEnd: !!data.cancel_at_period_end,
+        eventAt,
       });
 
       // Plan change (see whop-client.ts + AGENT_RULES): a change-plan
@@ -73,7 +84,7 @@ export async function applyWhopWebhookEvent(
       const supersedes = metadata.supersedes;
       if (supersedes && supersedes !== membershipId) {
         await cancelMembership(env, supersedes, "immediate");
-        await setSubscriptionStatus(db, supersedes, "canceled");
+        await setSubscriptionStatus(db, supersedes, "canceled", { eventAt });
       }
 
       if (isNew) await sendPaymentEmail(db, env, { kind: "subscription_started", userId, planKey });
@@ -86,9 +97,10 @@ export async function applyWhopWebhookEvent(
         str(data.membership_id) || str(data.membership?.id) || str(data.membership);
       if (!membershipId) return;
       const existing = await getSubscriptionByProviderId(db, membershipId);
-      if (!existing) return;
+      if (!existing || isStaleEvent(existing, eventAt)) return;
       await setSubscriptionStatus(db, membershipId, "active", {
         currentPeriodEnd: toDate(data.period_end ?? data.renewal_period_end),
+        eventAt,
       });
       await sendPaymentEmail(db, env, {
         kind: "subscription_renewed",
@@ -140,8 +152,8 @@ export async function applyWhopWebhookEvent(
         str(data.id);
       if (!membershipId) return;
       const existing = await getSubscriptionByProviderId(db, membershipId);
-      if (!existing) return;
-      await setSubscriptionStatus(db, membershipId, "past_due");
+      if (!existing || isStaleEvent(existing, eventAt)) return;
+      await setSubscriptionStatus(db, membershipId, "past_due", { eventAt });
       await sendPaymentEmail(db, env, {
         kind: "payment_failed",
         userId: existing.userId,
@@ -153,7 +165,8 @@ export async function applyWhopWebhookEvent(
     case "membership.cancel_at_period_end_changed": {
       const membershipId = str(data.id);
       if (!membershipId) return;
-      await setCancelAtPeriodEnd(db, membershipId, !!data.cancel_at_period_end);
+      if (isStaleEvent(await getSubscriptionByProviderId(db, membershipId), eventAt)) return;
+      await setCancelAtPeriodEnd(db, membershipId, !!data.cancel_at_period_end, eventAt);
       return;
     }
 
@@ -161,7 +174,10 @@ export async function applyWhopWebhookEvent(
       const membershipId = str(data.id);
       if (!membershipId) return;
       const existing = await getSubscriptionByProviderId(db, membershipId);
-      await setSubscriptionStatus(db, membershipId, data.status === "expired" ? "expired" : "canceled");
+      if (isStaleEvent(existing, eventAt)) return;
+      await setSubscriptionStatus(db, membershipId, data.status === "expired" ? "expired" : "canceled", {
+        eventAt,
+      });
       if (existing) {
         await sendPaymentEmail(db, env, {
           kind: "subscription_canceled",

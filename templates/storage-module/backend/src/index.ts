@@ -3,6 +3,8 @@ import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
 import { getAuth, type AuthEnv } from "./auth/auth";
 import { getDb } from "./db/client";
+import { closeDbAfterRequest } from "./db/client";
+import { apiRateLimit, hasSessionCookie } from "./auth/throttle";
 import { filesRoutes } from "./storage/routes";
 import type { StorageEnv } from "./storage/client";
 
@@ -21,6 +23,11 @@ const app = new Hono<{ Bindings: Bindings }>()
   // but isn't our frontend (SameSite=Lax alone doesn't stop same-site
   // sibling subdomains). Requests with no Origin (curl, server-to-server
   // webhooks) pass through; /api/payments/webhook is signature-verified.
+  // End every Postgres client the request opened (see db/client.ts).
+  .use("*", closeDbAfterRequest())
+  // Coarse per-IP flood limit. Webhook callers are provider IPs and are
+  // authenticated by signature instead.
+  .use("/api/*", apiRateLimit({ window: 60, max: 120, exempt: ["/api/payments/webhook"] }))
   .use("/api/*", secureHeaders({ crossOriginResourcePolicy: false }))
   .use("/api/*", async (c, next) => {
     const method = c.req.method;
@@ -38,6 +45,7 @@ const app = new Hono<{ Bindings: Bindings }>()
   })
   .get("/api/health", (c) => c.json({ ok: true }))
   .get("/api/me", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ user: null }, 200);
     const auth = getAuth(c.env, getDb(c.env));
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) {

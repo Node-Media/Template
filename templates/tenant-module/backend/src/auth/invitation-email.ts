@@ -32,9 +32,12 @@ export async function sendInvitationEmail(
   // line and text body are plain text, not HTML — escaping them too
   // would show a literal "&amp;" for an org named e.g. "Bed &
   // Breakfast", so they use the raw values instead.
+  // Subjects are header values: strip CR/LF (and Unicode line separators)
+  // so a crafted org name can't inject extra headers, and cap the length.
+  const subjectOrgName = data.organization.name.replace(/[\r\n\u2028\u2029]+/g, " ").slice(0, 100);
   await sendEmail(env, {
     to: data.email,
-    subject: `You've been invited to join ${data.organization.name}`,
+    subject: `You've been invited to join ${subjectOrgName}`,
     html: `<p>You've been invited to join <strong>${escapeHtml(data.organization.name)}</strong> as ${escapeHtml(String(data.role))}.</p><p><a href="${acceptUrl}">Accept invitation</a></p>`,
     text: `You've been invited to join ${data.organization.name} as ${String(data.role)}.\n\nAccept: ${acceptUrl}`,
   });

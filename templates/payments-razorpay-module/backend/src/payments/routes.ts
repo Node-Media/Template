@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { validator } from "hono/validator";
 import { eq } from "drizzle-orm";
 import type { AuthEnv } from "../auth/auth";
 import { getAuth } from "../auth/auth";
@@ -19,6 +20,7 @@ import { getActiveSubscriptionForUser } from "./subscription-store";
 import { commonPaymentsRoutes } from "./common-routes";
 import { applyRazorpayWebhookEvent, type RazorpayWebhookEvent } from "./webhook-handlers";
 import type { PaymentEmailEnv } from "./emails";
+import { hasSessionCookie, userAllowed } from "../auth/throttle";
 
 type Bindings = AuthEnv & RazorpayEnv & PaymentEmailEnv;
 
@@ -67,9 +69,14 @@ async function readWebhookBody(req: Request): Promise<string | null> {
 export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
   .route("/", commonPaymentsRoutes)
   .post("/checkout", async (c) => {
-    const auth = getAuth(c.env, getDb(c.env));
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
+    const db = getDb(c.env);
+    const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
+    }
 
     const body = await c.req.json<{ planKey?: string }>().catch(() => null);
     const plan = body?.planKey ? getPlan(body.planKey) : undefined;
@@ -115,24 +122,38 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
       keyId: c.env.RAZORPAY_KEY_ID,
     });
   })
-  .post("/verify", async (c) => {
-    const auth = getAuth(c.env, getDb(c.env));
+  .post(
+    "/verify",
+    // validator() gives the route a typed JSON input, so the frontend can
+    // call it through the Hono RPC client (apiClient) instead of a raw
+    // fetch() — keeping the "no untyped calls to our own API" rule.
+    // Razorpay Checkout's handler returns snake_case fields.
+    validator("json", (value, c) => {
+      const v = (value ?? {}) as Record<string, unknown>;
+      const str = (k: string) => (typeof v[k] === "string" && v[k] ? (v[k] as string) : undefined);
+      const razorpay_payment_id = str("razorpay_payment_id");
+      const razorpay_signature = str("razorpay_signature");
+      if (!razorpay_payment_id || !razorpay_signature) {
+        return c.json({ error: "razorpay_payment_id and razorpay_signature are required" }, 400);
+      }
+      return {
+        razorpay_payment_id,
+        razorpay_signature,
+        razorpay_order_id: str("razorpay_order_id"),
+        razorpay_subscription_id: str("razorpay_subscription_id"),
+      };
+    }),
+    async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
+    const db = getDb(c.env);
+    const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
-
-    // Razorpay Checkout's handler returns snake_case fields — the
-    // frontend passes them straight through.
-    const body = await c.req
-      .json<{
-        razorpay_payment_id?: string;
-        razorpay_order_id?: string;
-        razorpay_subscription_id?: string;
-        razorpay_signature?: string;
-      }>()
-      .catch(() => null);
-    if (!body?.razorpay_payment_id || !body?.razorpay_signature) {
-      return c.json({ error: "razorpay_payment_id and razorpay_signature are required" }, 400);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
     }
+
+    const body = c.req.valid("json");
 
     let ok = false;
     if (body.razorpay_subscription_id) {
@@ -155,16 +176,19 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     // Signature valid = the payment really happened. Entitlements are
     // still granted from the webhook (order.paid / subscription.charged)
     // — the browser can close before this runs.
-    console.log(
-      `[payments] razorpay ${body.razorpay_subscription_id ?? body.razorpay_order_id} verified for user ${session.user.id}.`
-    );
+    console.log("[payments] razorpay signature verified.");
     return c.json({ ok: true });
-  })
+    }
+  )
   .post("/subscription/cancel", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
+    }
 
     const body = await c.req.json<{ atPeriodEnd?: boolean }>().catch(() => null);
     const sub = await getActiveSubscriptionForUser(db, session.user.id);
@@ -179,10 +203,14 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     return c.json({ ok: true });
   })
   .post("/subscription/change", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
+    }
 
     const body = await c.req.json<{ planKey?: string }>().catch(() => null);
     const plan = body?.planKey ? getPlan(body.planKey) : undefined;

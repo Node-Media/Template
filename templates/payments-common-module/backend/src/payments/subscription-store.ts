@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, lte, or } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { subscription, purchase } from "../db/schema";
 
@@ -24,7 +24,29 @@ type UpsertSubArgs = {
   // Date       = "set it"
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  // When the PROVIDER says this event happened (not when we processed it).
+  // Writes carrying an eventAt older than the row's lastEventAt are
+  // dropped, so a delayed/replayed older event can't overwrite newer state.
+  eventAt?: Date;
 };
+
+// True when `eventAt` is strictly older than the last provider event
+// already applied to this row. Equal timestamps are allowed through
+// (providers stamp whole seconds, so related events often tie).
+export function isStaleEvent(
+  existing: { lastEventAt: Date | null } | null | undefined,
+  eventAt: Date | undefined
+): boolean {
+  return !!(existing?.lastEventAt && eventAt && eventAt.getTime() < existing.lastEventAt.getTime());
+}
+
+// SQL guard for the same rule, so two events racing each other can't both
+// pass an application-level check and then apply out of order.
+function notStale(eventAt: Date | undefined) {
+  return eventAt
+    ? or(isNull(subscription.lastEventAt), lte(subscription.lastEventAt, eventAt))
+    : undefined;
+}
 
 // Insert-or-update keyed on providerSubscriptionId (its UNIQUE column),
 // so a redelivered webhook — or activated/charged/cancelled arriving out
@@ -42,11 +64,14 @@ export async function upsertSubscription(db: Db, args: UpsertSubArgs): Promise<v
       status: args.status,
       currentPeriodEnd: args.currentPeriodEnd ?? null,
       cancelAtPeriodEnd: args.cancelAtPeriodEnd ?? false,
+      lastEventAt: args.eventAt ?? null,
       updatedAt: now,
     })
     .onConflictDoUpdate({
       target: subscription.providerSubscriptionId,
+      setWhere: notStale(args.eventAt),
       set: {
+        ...(args.eventAt ? { lastEventAt: args.eventAt } : {}),
         planKey: args.planKey,
         status: args.status,
         ...(args.currentPeriodEnd !== undefined
@@ -66,29 +91,37 @@ export async function setSubscriptionStatus(
   db: Db,
   providerSubscriptionId: string,
   status: SubStatus,
-  extra?: { currentPeriodEnd?: Date | null }
+  extra?: { currentPeriodEnd?: Date | null; eventAt?: Date }
 ): Promise<void> {
   await db
     .update(subscription)
     .set({
       status,
+      ...(extra?.eventAt ? { lastEventAt: extra.eventAt } : {}),
       ...(extra?.currentPeriodEnd !== undefined
         ? { currentPeriodEnd: extra.currentPeriodEnd }
         : {}),
       updatedAt: new Date(),
     })
-    .where(eq(subscription.providerSubscriptionId, providerSubscriptionId));
+    .where(
+      and(eq(subscription.providerSubscriptionId, providerSubscriptionId), notStale(extra?.eventAt))
+    );
 }
 
 export async function setCancelAtPeriodEnd(
   db: Db,
   providerSubscriptionId: string,
-  value: boolean
+  value: boolean,
+  eventAt?: Date
 ): Promise<void> {
   await db
     .update(subscription)
-    .set({ cancelAtPeriodEnd: value, updatedAt: new Date() })
-    .where(eq(subscription.providerSubscriptionId, providerSubscriptionId));
+    .set({
+      cancelAtPeriodEnd: value,
+      ...(eventAt ? { lastEventAt: eventAt } : {}),
+      updatedAt: new Date(),
+    })
+    .where(and(eq(subscription.providerSubscriptionId, providerSubscriptionId), notStale(eventAt)));
 }
 
 export async function getSubscriptionByProviderId(db: Db, providerSubscriptionId: string) {

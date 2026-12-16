@@ -10,6 +10,7 @@ import { getActiveSubscriptionForUser } from "./subscription-store";
 import { commonPaymentsRoutes } from "./common-routes";
 import { applyWhopWebhookEvent, type WhopWebhookEvent } from "./webhook-handlers";
 import type { PaymentEmailEnv } from "./emails";
+import { hasSessionCookie, userAllowed } from "../auth/throttle";
 
 type Bindings = AuthEnv & WhopEnv & PaymentEmailEnv;
 
@@ -57,9 +58,14 @@ async function readWebhookBody(req: Request): Promise<string | null> {
 export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
   .route("/", commonPaymentsRoutes)
   .post("/checkout", async (c) => {
-    const auth = getAuth(c.env, getDb(c.env));
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
+    const db = getDb(c.env);
+    const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
+    }
 
     const body = await c.req
       .json<{ planKey?: string; redirectUrl?: string }>()
@@ -93,10 +99,14 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     return c.json({ purchaseUrl: checkout.purchaseUrl });
   })
   .post("/subscription/cancel", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
+    }
 
     const body = await c.req.json<{ atPeriodEnd?: boolean }>().catch(() => null);
     const sub = await getActiveSubscriptionForUser(db, session.user.id);
@@ -112,10 +122,14 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     return c.json({ ok: true });
   })
   .post("/subscription/change", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session) return c.json({ error: "Unauthorized" }, 401);
+    if (!(await userAllowed(db, session.user.id, "payments", { window: 600, max: 20 }))) {
+      return c.json({ error: "Too many requests — slow down and try again shortly" }, 429);
+    }
 
     const body = await c.req.json<{ planKey?: string }>().catch(() => null);
     const plan = body?.planKey ? getPlan(body.planKey) : undefined;
@@ -189,7 +203,7 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
     // retries — otherwise a transient error would be deduped away and the
     // entitlement / email never applied. Handlers are idempotent.
     try {
-      await applyWhopWebhookEvent(db, c.env, event);
+      await applyWhopWebhookEvent(db, c.env, event, eventTime(event, c.req.header("webhook-timestamp")));
     } catch (err) {
       console.error(`[payments] whop handler error for ${event.type} (${event.id}): ${String(err)}`);
       await db
@@ -201,3 +215,16 @@ export const paymentsRoutes = new Hono<{ Bindings: Bindings }>()
 
     return c.json({ ok: true });
   });
+
+// Provider-side time of a Whop event, for per-membership ordering.
+// Prefers the payload's own `timestamp`; falls back to the Standard
+// Webhooks `webhook-timestamp` header (signed, and already checked
+// against a replay window by verifyWhopWebhook). Clamped to "now" so a
+// skewed clock can't pin a membership's lastEventAt in the future and
+// freeze every later event.
+function eventTime(event: WhopWebhookEvent, headerTs: string | undefined): Date | undefined {
+  let t = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+  if (Number.isNaN(t) && headerTs && /^\d+$/.test(headerTs)) t = Number(headerTs) * 1000;
+  if (Number.isNaN(t)) return undefined;
+  return new Date(Math.min(t, Date.now()));
+}

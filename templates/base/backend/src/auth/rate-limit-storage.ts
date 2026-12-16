@@ -1,3 +1,6 @@
+import type { Db } from "../db/client";
+import { consumeThrottle } from "./throttle";
+
 // Better Auth's rate limiter defaults to in-memory storage. In
 // Cloudflare Workers each request can land in a fresh isolate, so that
 // default is effectively a no-op in production (it can look fine under
@@ -10,12 +13,12 @@
 // semantics and immediate revocation, which KV can't give — it has no
 // atomic operations and is eventually consistent across locations.
 //
-// Caveat for the counters themselves: `consume` below is a best-effort
+// Caveat for the KV counters: `consume` below is a best-effort
 // get-then-put. Under a tight concurrent burst against one key, a few
 // requests can slip past the limit, and counters can lag between
-// Cloudflare locations. That's an accepted trade-off for abuse
-// throttling; if you need hard guarantees, back this with a Durable
-// Object (or Better Auth's `storage: "database"`) instead.
+// Cloudflare locations. That's accepted for coarse abuse throttling; the
+// sign-in / email-code endpoints are routed to Postgres instead (see
+// STRICT_PATH) where the count is atomic.
 //
 // KV rejects any expirationTtl below 60s. Better Auth passes its own
 // per-route windows (e.g. a shorter one on sign-in), so clamp up: the
@@ -30,6 +33,22 @@ type RateLimitStorage = {
     rule: { window: number; max: number }
   ) => Promise<{ allowed: boolean; retryAfter: number | null }>;
 };
+
+// Rate-limit keys Better Auth builds look like "<ip>|<path>". Sign-in and
+// email-code endpoints are the brute-force / mail-bombing surface, so they
+// are counted atomically in Postgres (throttle.ts); everything else uses
+// the cheap, best-effort KV counter below.
+const STRICT_PATH = /\|\/(?:email-otp\/|sign-in\/)/;
+
+export function createRateLimitStorage(kv: KVNamespace, db: Db): RateLimitStorage {
+  const kvStorage = createKvRateLimitStorage(kv);
+  return {
+    consume: (key, rule) =>
+      STRICT_PATH.test(key)
+        ? consumeThrottle(db, `ba|${key}`, rule)
+        : kvStorage.consume(key, rule),
+  };
+}
 
 export function createKvRateLimitStorage(kv: KVNamespace): RateLimitStorage {
   return {

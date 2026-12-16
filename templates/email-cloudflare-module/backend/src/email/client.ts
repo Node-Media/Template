@@ -56,7 +56,7 @@ export type SendEmailArgs = {
 // codes and invitation links — so only emit it on a local dev server.
 // In any deployed environment (FRONTEND_URL not localhost) log just the
 // fact that mail wasn't sent, never the credential-bearing content.
-function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
+export function isLocalDev(env: { FRONTEND_URL?: string }): boolean {
   try {
     const host = new URL(env.FRONTEND_URL ?? "").hostname;
     return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
@@ -75,6 +75,13 @@ export async function sendEmail(env: EmailEnv, { to, subject, html, text }: Send
       console.error(`[email] EMAIL binding/EMAIL_FROM not configured — "${subject}" was NOT sent (body not logged outside local dev).`);
     }
     return false;
+  }
+
+  // Local dev: wrangler's simulated binding doesn't surface the message
+  // body, and the subject deliberately no longer carries sign-in codes, so
+  // print the message here. Never in a deployed environment.
+  if (isLocalDev(env)) {
+    console.log(`[email] (local dev) to: ${to}\nsubject: ${subject}\n${text ?? html}`);
   }
 
   try {

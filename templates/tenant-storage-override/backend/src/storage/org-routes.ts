@@ -16,6 +16,7 @@ import {
   UploadTooLargeError,
   type StorageEnv,
 } from "./client";
+import { hasSessionCookie, userAllowed } from "../auth/throttle";
 
 type Bindings = AuthEnv & StorageEnv;
 
@@ -47,6 +48,7 @@ async function canManageOrg(
 
 export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
   .post("/org", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
@@ -59,6 +61,9 @@ export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
     if (!organization) return c.json({ error: "No active organization" }, 400);
     if (!(await canManageOrg(db, session.user.id, organization.id))) {
       return c.json({ error: "Only organization owners and admins can change the logo" }, 403);
+    }
+    if (!(await userAllowed(db, session.user.id, "upload", { window: 3600, max: 30 }))) {
+      return c.json({ error: "Too many uploads — try again later" }, 429);
     }
 
     const contentType = parseAllowedContentType(c.req.header("content-type"));
@@ -82,6 +87,7 @@ export const orgFilesRoutes = new Hono<{ Bindings: Bindings }>()
     return c.json({ ok: true });
   })
   .delete("/org", async (c) => {
+    if (!hasSessionCookie(c.req.raw.headers)) return c.json({ error: "Unauthorized" }, 401);
     const db = getDb(c.env);
     const auth = getAuth(c.env, db);
     const session = await auth.api.getSession({ headers: c.req.raw.headers });

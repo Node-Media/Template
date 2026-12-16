@@ -140,6 +140,31 @@ past a limit. That's accepted for abuse throttling.
 into it, and KV can't consume a one-time code atomically or revoke a
 session immediately. KV is only the rate limiter's store.
 
+### Request guards, throttles, and DB clients
+- **No DB work for requests that can't be authenticated:** route handlers
+  call `hasSessionCookie()` (`auth/throttle.ts`) and return 401 *before*
+  `getDb()`. Do the same in any route you add. `/api/auth/*` is the
+  exception — sign-in has no cookie yet.
+- **Flood limit:** `apiRateLimit()` (KV, best-effort) caps every `/api`
+  request per IP at 120/min; the payments webhook path is exempt because
+  it is authenticated by signature.
+- **Atomic limits:** `consumeThrottle()` / `userAllowed()` do the check
+  and the increment in one Postgres statement (the `auth_throttle`
+  table). Use them where being slightly over the limit is a security or
+  cost problem (uploads, payment provider calls, push subscribe, OTP).
+  KV is only for coarse throttling.
+- **Close what you open:** `getDb()` registers each postgres.js client
+  with `closeDbAfterRequest()` (mounted first in `index.ts`), which ends
+  them via `waitUntil` once the response is sent. Don't use `getDb()`
+  from a `waitUntil` callback that outlives the request — build and close
+  your own client there.
+- **Origin check + security headers** run on `/api/*` in `index.ts`:
+  mutating requests with an `Origin` other than `FRONTEND_URL` get 403.
+- **Sessions are not cached in the cookie** (`session.cookieCache` is
+  off), so sign-out / revocation / user deletion take effect on the very
+  next request, at the cost of one DB round trip per authenticated
+  request.
+
 ### Better Auth schema drift on upgrade
 **Symptom:** `BetterAuthError: The field "X" does not exist in the
 schema for the model "Y"` at runtime, even though the app typechecks.
